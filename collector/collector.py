@@ -30,6 +30,7 @@ import hmac
 import json
 import os
 import re
+import shlex
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -38,10 +39,11 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
 import pages
+import terminal
 import ssh as sshmod
 import actions
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 SAFE_HOST = re.compile(r"[^A-Za-z0-9._-]+")
 COOKIE_NAME = "dsh_mon_token"
 LOOPBACK_BINDS = {"127.0.0.1", "::1", "localhost"}
@@ -224,6 +226,8 @@ class Handler(BaseHTTPRequestHandler):
     refresh_seconds: float
     keep_days: int
     simulate_ssh: bool = False
+    assets_dir: Path = Path("assets")
+    terminal_command: list[str] | None = None
 
     def log_message(self, fmt: str, *args) -> None:
         pass
@@ -437,6 +441,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True, "hosts": len(known_hosts(self.data_dir)),
                                     "version": VERSION, "at": now_iso(), "pid": os.getpid()})
 
+        if path.startswith("/assets/"):
+            name = path[len("/assets/"):]
+            asset = self.assets_dir / name
+            if name not in {"xterm.js", "xterm.css", "addon-fit.js"} or not asset.is_file():
+                return self._html(404, pages.page("404", "<h1>Нет такого файла</h1>"))
+            ctype = ("text/css; charset=utf-8" if name.endswith(".css")
+                     else "text/javascript; charset=utf-8")
+            return self._send(200, asset.read_bytes(), ctype,
+                              {"Cache-Control": "public, max-age=86400"})
         if not self._authorized():
             return self._deny_page(429 if self._limited() else 401)
 
@@ -455,6 +468,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._html(200, pages.keys_page(sshmod.load_keys(self.data_dir),
                                                    actions.sudoers_snippet()), extra_headers)
 
+
+        if path.startswith("/term/") and path.endswith("/ws"):
+            host = safe_host(path[len("/term/"):-len("/ws")])
+            if not self._authorized():
+                return self._deny_page(429 if self._limited() else 401)
+            terminal.serve(self, self.data_dir, host,
+                           command_override=self.terminal_command)
+            self.close_connection = True
+            return
+
         if path == "/metrics":
             return self._send(200, prometheus(hosts_with_snapshots(self.data_dir),
                                               self.stale_seconds).encode(), "text/plain; version=0.0.4")
@@ -463,6 +486,8 @@ class Handler(BaseHTTPRequestHandler):
             rest = path[len("/host/"):]
             host, _, tail = rest.partition("/")
             host = safe_host(host)
+            if tail == "term":
+                return self._html(200, pages.terminal_page(host), extra_headers)
             if tail == "ssh":
                 return self._html(200, pages.ssh_page(host, sshmod.target_of(self.data_dir, host)),
                                   extra_headers)
@@ -550,6 +575,8 @@ def main() -> int:
     ap.add_argument("--token")
     ap.add_argument("--simulate-ssh", action="store_true",
                     help="не вызывать ssh, отвечать как при успешной команде (тесты/демо)")
+    ap.add_argument("--terminal-command",
+                    help="переопределить команду терминала (тесты): вместо ssh запускать её")
     ap.add_argument("--version", action="version", version=VERSION)
     args = ap.parse_args()
 
@@ -576,6 +603,11 @@ def main() -> int:
     Handler.refresh_seconds = float(config.get("refresh_seconds", 15))
     Handler.keep_days = keep_days
     Handler.simulate_ssh = bool(args.simulate_ssh or config.get("simulate_ssh", False))
+    Handler.assets_dir = Path(__file__).resolve().parent / "assets"
+    if args.terminal_command:
+        raw = args.terminal_command.strip()
+        # JSON-список предпочтителен: shlex ломает windows-пути с обратными слэшами
+        Handler.terminal_command = json.loads(raw) if raw.startswith("[") else shlex.split(raw)
 
     prune(data_dir, keep_days)
     threading.Thread(target=retention_loop, args=(data_dir, keep_days), daemon=True).start()

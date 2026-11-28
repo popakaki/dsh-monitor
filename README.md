@@ -239,6 +239,27 @@ dsh-monitor-ops ALL=(root) NOPASSWD: /bin/systemctl reboot, /usr/bin/systemctl r
 Для минимальных прав перечислите конкретные юниты вместо `*` (пример есть на
 странице «SSH-ключи»). Проверка: `sudo -n systemctl restart nginx`.
 
+## Терминал в браузере (PTY)
+
+`/host/<h>/term` — настоящий терминал, а не консоль команд: сервер открывает
+`pty.openpty()`, ставит `TIOCSWINSZ` по размеру окна и гоняет байты через
+WebSocket. Поэтому работают `vim`, `htop`, `less`, цвета и полноэкранные TUI.
+Для удалённого хоста запускается `ssh -tt` с ключом из реестра коллектора, для
+самого коллектора — `$SHELL -l`.
+
+xterm.js лежит в репозитории (`collector/assets`), внешние CDN не нужны.
+В `audit.jsonl` попадает только факт сессии (хост, размер, код возврата,
+длительность) — нажатия не логируются.
+
+Для nginx обязательны заголовки апгрейда, иначе WebSocket не поднимется:
+
+```nginx
+proxy_http_version 1.1;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection "upgrade";
+proxy_read_timeout 3600s;
+```
+
 ## API
 
 | Метод | Путь | Назначение |

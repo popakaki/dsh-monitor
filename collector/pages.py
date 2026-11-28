@@ -168,7 +168,8 @@ def host_page(host: str, snap: dict, samples: list[dict], has_key: bool, key_inf
     host_id = str(snap.get("host_id") or "")[:12]
     uptime_days = (host_meta.get("uptime_s") or 0) / 86400
     ssh_block = (
-        f"<a href='/host/{esc(host)}/ssh'>Открыть SSH-консоль</a> "
+        f"<a href='/host/{esc(host)}/term'>Открыть терминал (PTY)</a> · "
+        f"<a href='/host/{esc(host)}/ssh'>Консоль команд</a> "
         f"<span class='muted'>(ключ: {esc((key_info or {}).get('user'))}@"
         f"{esc((key_info or {}).get('address'))}:{esc((key_info or {}).get('port'))})</span>"
         if has_key else
@@ -287,6 +288,61 @@ document.getElementById('cmd').addEventListener('keydown', (e) => {{
 }});
 </script>"""
     return page(f"SSH {host}", body)
+
+
+def terminal_page(host: str) -> str:
+    """Настоящий терминал: xterm.js (лежит локально) + WebSocket + PTY на сервере."""
+    body = f"""
+<h1>Терминал · {esc(host)}</h1>
+<small>PTY через WebSocket · в audit.jsonl пишется только факт сессии, не нажатия</small>
+<div class="nav"><a href="/host/{esc(host)}">← детали хоста</a><a href="/">сводка</a><a href="/keys">ключи</a></div>
+<div id="term" style="height:72vh;margin-top:14px;border:1px solid #23262e;border-radius:10px;
+ padding:6px;background:#0b0d11"></div>
+<script src="/assets/xterm.js"></script>
+<script src="/assets/addon-fit.js"></script>
+<script>
+const HOST = '{esc(host)}';
+const term = new Terminal({{
+  cursorBlink: true,
+  fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace',
+  fontSize: 13,
+  scrollback: 5000,
+  theme: {{ background: '#0b0d11', foreground: '#e6e6e6', cursor: '#7fb4ff' }}
+}});
+const fit = new FitAddon.FitAddon();
+term.loadAddon(fit);
+term.open(document.getElementById('term'));
+fit.fit();
+
+const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+const sock = new WebSocket(proto + '://' + location.host + '/term/' + encodeURIComponent(HOST) + '/ws');
+sock.binaryType = 'arraybuffer';
+
+function sendResize() {{
+  if (sock.readyState === 1) sock.send(JSON.stringify({{t: 'resize', c: term.cols, r: term.rows}}));
+}}
+
+sock.onopen = () => {{ sendResize(); term.focus(); }};
+sock.onmessage = (ev) => {{
+  if (typeof ev.data === 'string') {{
+    try {{
+      const m = JSON.parse(ev.data);
+      if (m.t === 'error') term.write('\\r\\n[!] ' + m.message + '\\r\\n');
+      if (m.t === 'exit') term.write('\\r\\n[сессия завершена, код ' + m.code + ']\\r\\n');
+    }} catch (e) {{}}
+    return;
+  }}
+  term.write(new Uint8Array(ev.data));
+}};
+sock.onclose = () => term.write('\\r\\n[соединение закрыто]\\r\\n');
+sock.onerror = () => term.write('\\r\\n[ошибка соединения]\\r\\n');
+
+term.onData((data) => {{
+  if (sock.readyState === 1) sock.send(new TextEncoder().encode(data));
+}});
+window.addEventListener('resize', () => {{ fit.fit(); sendResize(); }});
+</script>"""
+    return page(f"Терминал · {host}", body)
 
 
 def keys_page(registry: dict, sudoers: str = "") -> str:
