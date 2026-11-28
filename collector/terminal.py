@@ -232,13 +232,23 @@ def serve(handler, data_dir: Path, host: str, command_override: list[str] | None
                                 "seconds": round(time.time() - started, 1)})
 
 
+ECHO_PROGRAM = (
+    "import sys\n"
+    "sys.stdout.write('TERM READY\\n')\n"
+    "sys.stdout.flush()\n"
+    "while True:\n"
+    "    data = sys.stdin.buffer.read(1)\n"
+    "    if not data:\n"
+    "        break\n"
+    "    sys.stdout.write(data.decode('utf-8', 'replace'))\n"
+    "    sys.stdout.flush()\n"
+)
+
+
 def simulate_command() -> list[str]:
-    """Команда для автотестов: эхо, без pty-специфики."""
-    if os.name == "nt":
-        return [sys.executable, "-c",
-                "import sys;sys.stdout.write('TERM READY\\n');sys.stdout.flush()\n"
-                "while True:\n"
-                "    d=sys.stdin.buffer.read(1)\n"
-                "    if not d: break\n"
-                "    sys.stdout.write(d.decode('utf-8','replace'));sys.stdout.flush()"]
-    return ["cat"]
+    """Команда для автотестов: печатает баннер и эхо.
+
+    Одинаково на всех ОС: через pty (Linux) и через пайпы (Windows) должен
+    приходить один и тот же ответ, иначе тест проверяет разное поведение.
+    """
+    return [sys.executable, "-c", ECHO_PROGRAM]

@@ -101,11 +101,14 @@ def recv_frame(sock: socket.socket, timeout: float = 5.0):
     return opcode, payload
 
 
-def read_until(sock: socket.socket, marker: bytes, deadline: float = 6.0) -> bytes:
+def read_until(sock: socket.socket, marker: bytes, deadline: float = 8.0) -> bytes:
     end = time.time() + deadline
     data = b""
     while time.time() < end and marker not in data:
-        opcode, payload = recv_frame(sock, timeout=1.0)
+        try:
+            opcode, payload = recv_frame(sock, timeout=1.0)
+        except (TimeoutError, OSError):
+            continue
         if opcode is None:
             break
         if opcode in (0x2, 0x1, 0x0):
