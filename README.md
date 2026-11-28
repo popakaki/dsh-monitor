@@ -46,6 +46,37 @@ sudo sh install.sh agent
 sudo nano /etc/dsh-monitor/agent.json         # url, token, что мониторить
 ```
 
+### Установка одной командой (чистый Ubuntu/Debian)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/popakaki/dsh-monitor/main/deploy/bootstrap.sh \
+  | sudo sh -s -- both
+```
+
+Скрипт сам: ставит git/python3, клонирует репозиторий в `/opt/dsh-monitor`,
+поднимает коллектор (`127.0.0.1:8443`) и агент, генерирует токен, создаёт
+пользователя `dsh-monitor-ops` с ключом и sudoers для кнопок restart/reboot,
+регистрирует ключ в коллекторе и печатает токен.
+
+Флаги: `collector`, `agent`, `both` (по умолчанию), `--dry-run`, `--self-test`,
+`--no-actions`. Проверка пост-фактум: `sudo sh deploy/verify-remote.sh`.
+
+### Публикация панели через nginx + TLS
+
+Коллектор слушает только localhost, наружу его выставляет nginx с basic-auth:
+
+```sh
+sudo sh deploy/fix-nginx-and-vhost.sh   # vhost + починка пустых proxy_set_header
+sudo certbot --nginx -d mon.example.com --non-interactive --agree-tos --redirect
+```
+
+Требования, на которых это ломается чаще всего:
+
+* `listen` должен указывать **на конкретный адрес**, если так слушает основной
+  nginx (`listen 192.168.1.100:443 ssl;`), иначе запрос уходит в чужой сокет;
+* `htpasswd` — владелец `root:www-data`, права `0640`, иначе nginx отдаёт 500;
+* `proxy_set_header Authorization "Bearer <token>";` избавляет от `?token=` в адресе.
+
 ### Установка из git одной командой
 
 Код клонируется в `/opt/dsh-monitor`, конфиги в `/etc/dsh-monitor` при повторной
