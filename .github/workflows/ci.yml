@@ -1,0 +1,53 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Синтаксис python
+        run: python -m py_compile agent/agent.py collector/collector.py collector/pages.py collector/ssh.py
+
+      - name: Синтаксис shell-скриптов
+        run: |
+          sh -n install.sh
+          sh -n update.sh
+
+      - name: Смоук-тест (снимок и ssh-команда)
+        run: python tests/smoke.py
+
+      - name: Коллектор отвечает, агент умеет собирать снимок на Linux
+        run: |
+          set -eu
+          python collector/collector.py --data /tmp/data --port 18080 --token ci-token --bind 127.0.0.1 &
+          sleep 1
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/)
+          test "$code" = "401"
+          code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:18080/?token=ci-token")
+          test "$code" = "200"
+          python agent/agent.py --simulate --dry-run > /tmp/snap.json
+          python - <<'PY'
+          import json
+          snap = json.load(open('/tmp/snap.json', encoding='utf-8'))
+          assert snap['schema'] == 1 and snap['host']['hostname'], snap
+          print('снимок валиден, ключей:', len(snap))
+          PY
+          curl -s -o /dev/null -w '%{http_code}\n' -X POST --data-binary @/tmp/snap.json \
+            -H 'Content-Type: application/json' -H 'Authorization: Bearer ci-token' \
+            http://127.0.0.1:18080/ingest | grep -qx 200
+          python agent/agent.py --dry-run --config /dev/null 2>/dev/null || true
