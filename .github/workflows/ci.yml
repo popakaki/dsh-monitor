@@ -38,7 +38,7 @@ jobs:
       - name: Самообновление (локальный bare-remote, теги, отказы, откат)
         run: python tests/updater_test.py
 
-- name: Анализ диска: root-режим probe пишет файл (настоящий du)
+      - name: "Анализ диска: root-probe пишет файл (настоящий du)"
         run: |
           set -eu
           mkdir -p /tmp/probe/{a,b}
