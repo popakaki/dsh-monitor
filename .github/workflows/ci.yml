@@ -38,6 +38,9 @@ jobs:
       - name: Самообновление (локальный bare-remote, теги, отказы, откат)
         run: python tests/updater_test.py
 
+      - name: Анализ диска (парсеры du/find/journal/docker, рендер)
+        run: python tests/disk_test.py
+
       - name: Терминал (WS-рукопожатие, эхо через PTY, resize, аудит)
         run: python tests/terminal_test.py
       - name: Действия (white-list, подтверждение, кулдаун, инъекции, аудит)

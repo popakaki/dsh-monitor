@@ -220,6 +220,8 @@ def host_page(host: str, snap: dict, samples: list[dict], has_key: bool, key_inf
 <h2>Диски</h2>
 <table><thead><tr><th>точка</th><th>занято</th><th>объём</th></tr></thead><tbody>{disk_rows}</tbody></table>
 
+{disk_section(snap)}
+
 <h2>Доступы</h2>
 <table><thead><tr><th>пользователь</th><th>терминал</th><th>откуда</th><th>с</th></tr></thead>
 <tbody>{sess_rows}</tbody></table>
@@ -288,6 +290,87 @@ document.getElementById('cmd').addEventListener('keydown', (e) => {{
 }});
 </script>"""
     return page(f"SSH {host}", body)
+
+
+def human_bytes(value) -> str:
+    try:
+        size = float(value)
+    except (TypeError, ValueError):
+        return "—"
+    for unit in ("Б", "КБ", "МБ", "ГБ", "ТБ"):
+        if size < 1024 or unit == "ТБ":
+            return f"{size:.1f} {unit}" if unit != "Б" else f"{int(size)} Б"
+        size /= 1024
+    return "—"
+
+
+def bar(value: float, maximum: float, width: int = 180) -> str:
+    share = 0 if maximum <= 0 else min(100.0, value / maximum * 100)
+    return (f'<span style="display:inline-block;height:8px;width:{int(share * width / 100)}px;'
+            f'background:#3f7ad1;border-radius:4px;vertical-align:middle;'
+            f'margin-right:8px"></span>')
+
+
+def disk_section(snap: dict) -> str:
+    """Раздел «Анализ занятого места» из disk_analysis в снимке."""
+    analysis = snap.get("disk_analysis")
+    if not isinstance(analysis, dict):
+        return ("<h2>Анализ занятого места</h2><p class='muted'>агент ещё не присылал разбивку: "
+                "включите <code>disk_analysis.enabled</code> и дождитесь цикла</p>")
+
+    rows = []
+    for path, entries in (analysis.get("paths") or {}).items():
+        if not entries:
+            rows.append(f"<tr class='fail'><td>{esc(path)}</td><td colspan='2'>"
+                        f"нет доступа (нужен <code>use_sudo</code> и sudoers для du)</td></tr>")
+            continue
+        header = entries[0]["bytes"] or 1
+        rows.append(f"<tr><td><b>{esc(path)}</b></td><td colspan='2' class='muted'>"
+                    f"всего {human_bytes(header)}</td></tr>")
+        for entry in entries:
+            name = entry["path"].replace(path.rstrip("/") + "/", "") or entry["path"]
+            if name == path:
+                continue
+            rows.append(
+                f"<tr><td>&nbsp;&nbsp;{esc(name)}</td>"
+                f"<td class='muted'>{human_bytes(entry['bytes'])}</td>"
+                f"<td>{bar(entry['bytes'], header)}</td></tr>"
+            )
+
+    files = "".join(
+        f"<tr><td>{esc(f['path'])}</td><td class='muted'>{human_bytes(f['bytes'])}</td></tr>"
+        for f in analysis.get("largest_files") or []
+    ) or "<tr><td colspan='2' class='muted'>крупных файлов не найдено</td></tr>"
+
+    docker_rows = "".join(
+        f"<tr><td>{esc(d.get('type'))}</td><td>{esc(d.get('size'))}</td>"
+        f"<td class='muted'>{esc(d.get('reclaimable'))}</td></tr>"
+        for d in analysis.get("docker") or []
+    )
+    docker_block = ""
+    if docker_rows:
+        docker_block = ("<h2>Docker</h2><table><thead><tr><th>тип</th><th>занято</th>"
+                        "<th>можно освободить</th></tr></thead><tbody>" + docker_rows + "</tbody></table>")
+
+    partial = ("<p class='warn'>Часть каталогов не прочитана: агент работает не от root. "
+               "Включите <code>disk_analysis.use_sudo</code> и добавьте sudoers для "
+               "<code>du</code>/<code>find</code>/<code>journalctl</code>.</p>"
+               if analysis.get("partial") else "")
+
+    journal = analysis.get("journal_bytes")
+    journal_line = (f"<p class='muted'>Журнал systemd: <b>{human_bytes(journal)}</b> "
+                    f"(лечится <code>SystemMaxUse=500M</code> + <code>journalctl --vacuum-size=500M</code>)</p>"
+                    if journal else "")
+
+    return f"""
+<h2>Анализ занятого места</h2>
+<small class="muted">снято {esc(analysis.get('at'))} ·
+ {'от root' if analysis.get('use_sudo') else 'без root (частично)'}</small>
+{partial}{journal_line}
+<table><thead><tr><th>каталог</th><th>размер</th><th></th></tr></thead><tbody>{''.join(rows)}</tbody></table>
+<h2>Крупнейшие файлы</h2>
+<table><thead><tr><th>файл</th><th>размер</th></tr></thead><tbody>{files}</tbody></table>
+{docker_block}"""
 
 
 def terminal_page(host: str) -> str:

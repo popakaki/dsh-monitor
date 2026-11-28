@@ -17,5 +17,16 @@
     { "url": "https://api.example.com/healthz", "expect_status": 200, "expect_text": "\"ok\"" }
   ],
   "web_timeout": 8,
-  "ca_file": null
+  "ca_file": null,
+  "disk_analysis": {
+    "enabled": true,
+    "interval_hours": 6,
+    "use_sudo": false,
+    "paths": ["/", "/var", "/home", "/opt"],
+    "top": 12,
+    "largest_files": true,
+    "largest_threshold": "200M",
+    "largest_count": 10,
+    "docker": null
+  }
 }

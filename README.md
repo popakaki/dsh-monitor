@@ -260,8 +260,32 @@ proxy_set_header Connection "upgrade";
 proxy_read_timeout 3600s;
 ```
 
-## API
+## Анализ занятого места
 
+На странице хоста — раздел «Анализ занятого места»: дерево каталогов с полосками
+доли, крупнейшие файлы, docker system df и размер журнала.
+
+Агент делает это редко (по умолчанию раз в 6 часов) и кеширует результат:
+
+```json
+"disk_analysis": {
+  "enabled": true, "interval_hours": 6, "use_sudo": false,
+  "paths": ["/", "/var", "/home", "/opt"], "top": 12,
+  "largest_files": true, "largest_threshold": "200M", "largest_count": 10
+}
+```
+
+Без root часть каталогов нечитаема (/var/lib/docker, /root, чужие /home) —
+в ответе будет partial: true, и страница это покажет. Чтобы видеть всё, включите
+use_sudo и добавьте узкий sudoers только на чтение:
+
+```sudoers
+dsh-monitor ALL=(root) NOPASSWD: /usr/bin/du, /usr/bin/find, /usr/bin/journalctl
+```
+
+JSON-версия блока: GET /api/hosts/<host>/disk.
+
+## API
 | Метод | Путь | Назначение |
 |---|---|---|
 | POST | `/ingest` | приём снимка (Bearer) |

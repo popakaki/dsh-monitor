@@ -43,7 +43,7 @@ import terminal
 import ssh as sshmod
 import actions
 
-VERSION = "1.6.3"
+VERSION = "1.7.0"
 SAFE_HOST = re.compile(r"[^A-Za-z0-9._-]+")
 COOKIE_NAME = "dsh_mon_token"
 LOOPBACK_BINDS = {"127.0.0.1", "::1", "localhost"}
@@ -547,6 +547,14 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(400, {"error": "hours"})
                 return self._json(200, {"host": host, "hours": hours,
                                         "samples": load_history(self.data_dir, host, hours)})
+            if tail == "disk":
+                snap = load_latest(self.data_dir, host)
+                if not snap:
+                    return self._json(404, {"error": "unknown host"})
+                analysis = snap.get("disk_analysis")
+                if not analysis:
+                    return self._json(404, {"error": "агент ещё не присылал анализ диска"})
+                return self._json(200, analysis)
             if tail:
                 return self._json(404, {"error": "not found"})
             snap = load_latest(self.data_dir, host)

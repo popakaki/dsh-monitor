@@ -44,7 +44,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.6.3"
+VERSION = "1.7.0"
 SPOOL_LIMIT = 500
 WEB_WORKERS = 8
 WEB_BUDGET_S = 25.0
@@ -304,6 +304,91 @@ def host_info() -> dict:
     }
 
 
+def parse_du(text: str) -> list[dict]:
+    """Разбирает вывод `du -x -d1 -B1`: строки вида «<байты>\t<путь>»."""
+    entries: list[dict] = []
+    for line in text.splitlines():
+        size, _, path = line.partition("\t")
+        size = size.strip()
+        path = path.strip()
+        if not path or not size.isdigit():
+            continue
+        entries.append({"path": path, "bytes": int(size)})
+    entries.sort(key=lambda e: e["bytes"], reverse=True)
+    return entries
+
+
+def parse_journal(text: str) -> int | None:
+    match = re.search(r"take up\s+([\d.,]+)\s*([KMGTP]?)", text or "", re.I)
+    if not match:
+        return None
+    value = float(match.group(1).replace(",", "."))
+    scale = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4, "P": 1024**5}
+    return int(value * scale.get(match.group(2).upper(), 1))
+
+
+def parse_find_sizes(text: str) -> list[dict]:
+    """Разбирает `find -printf '%s\\t%p\\n'`."""
+    files: list[dict] = []
+    for line in text.splitlines():
+        size, _, path = line.partition("\t")
+        if size.strip().isdigit() and path.strip():
+            files.append({"path": path.strip(), "bytes": int(size.strip())})
+    files.sort(key=lambda e: e["bytes"], reverse=True)
+    return files
+
+
+def parse_docker_df(text: str) -> list[dict]:
+    """Строки `docker system df`: TYPE TOTAL ACTIVE SIZE RECLAIMABLE."""
+    rows: list[dict] = []
+    for line in (text or "").splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 4 or parts[0] == "TYPE":
+            continue
+        rows.append({"type": parts[0], "total": parts[1], "active": parts[2],
+                     "size": parts[3], "reclaimable": " ".join(parts[4:-1]) if len(parts) > 5 else ""})
+    return rows
+
+
+def disk_analysis(config: dict, runner=run) -> dict:
+    """Снимок занятого места: du по верхним каталогам, крупные файлы, журнал, docker.
+
+    Запускается редко (интервал в конфиге): du по корню — тяжёлая операция.
+    Без root часть каталогов не читается — это штатно, в ответе ставится partial.
+    """
+    cfg = config.get("disk_analysis") or {}
+    paths = cfg.get("paths") or ["/"]
+    use_sudo = bool(cfg.get("use_sudo", False))
+    top = int(cfg.get("top", 12))
+    prefix = ["sudo", "-n"] if use_sudo else []
+
+    result: dict = {"at": now_iso(), "use_sudo": use_sudo, "paths": {},
+                    "largest_files": [], "journal_bytes": None, "docker": [], "partial": False}
+
+    for path in paths:
+        text = runner(prefix + ["du", "-x", "-d", "1", "-B1", path], timeout=120)
+        entries = parse_du(text)[:top]
+        result["paths"][path] = entries
+        if not entries:
+            result["partial"] = True
+
+    if cfg.get("largest_files", True):
+        threshold = str(cfg.get("largest_threshold", "200M"))
+        text = runner(prefix + ["find", "/", "-xdev", "-type", "f", "-size", threshold,
+                                "-printf", "%s\t%p\n"], timeout=120)
+        result["largest_files"] = parse_find_sizes(text)[: int(cfg.get("largest_count", 10))]
+
+    result["journal_bytes"] = parse_journal(runner(prefix + ["journalctl", "--disk-usage"], timeout=20))
+
+    docker_available = cfg.get("docker")
+    if docker_available is None:
+        docker_available = bool(shutil.which("docker"))
+    if docker_available:
+        result["docker"] = parse_docker_df(runner(["docker", "system", "df"], timeout=20))
+
+    return result
+
+
 # ------------------------------------------------------------------------ collect
 class Collector:
     def __init__(self, config: dict):
@@ -312,6 +397,43 @@ class Collector:
         self.prev_net = net_totals()
         self.prev_at = time.monotonic()
         self._access: tuple[float, dict] | None = None
+        self._analysis_path = Path(config.get("analysis_cache")
+                                   or Path(config.get("spool", "/var/lib/dsh-monitor/queue.jsonl")).parent
+                                   / "disk-analysis.json")
+
+    def disk_analysis(self) -> dict | None:
+        """Анализ занятого места с TTL: du по корню дорого гонять каждую минуту."""
+        cfg = self.config.get("disk_analysis") or {}
+        if cfg.get("enabled", False) is False:
+            return None
+        ttl = float(cfg.get("interval_hours", 6)) * 3600
+        cached: dict | None = None
+        try:
+            cached = json.loads(self._analysis_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cached = None
+        if cached:
+            try:
+                stamp = datetime.fromisoformat(str(cached.get("at")).replace("Z", "+00:00"))
+                if (datetime.now(timezone.utc) - stamp).total_seconds() < ttl:
+                    return cached
+            except (TypeError, ValueError):
+                pass
+        # защита от параллельных циклов и от зависшего du: анализ только один раз
+        if getattr(self, "_analysis_running", False):
+            return cached
+        self._analysis_running = True
+        try:
+            fresh = disk_analysis(self.config)
+            self._analysis_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._analysis_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(fresh, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self._analysis_path)
+            return fresh
+        except OSError:
+            return cached
+        finally:
+            self._analysis_running = False
 
     def access(self) -> dict:
         if not self.config.get("collect_access", True):
@@ -358,6 +480,7 @@ class Collector:
             "web": web_checks(cfg.get("web") or [], float(cfg.get("web_timeout", 8)),
                               cfg.get("ca_file")),
             "access": self.access(),
+            "disk_analysis": self.disk_analysis(),
             "tags": cfg.get("tags", []),
         }
 
