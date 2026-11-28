@@ -1,0 +1,23 @@
+[Unit]
+Description=dsh-monitor agent — сбор состояния хоста и отправка на коллектор
+Documentation=file:/opt/dsh-monitor/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/dsh-monitor/agent/agent.py --config /etc/dsh-monitor/agent.json
+Restart=always
+RestartSec=10
+# агент читает /proc, journalctl и systemctl, поэтому нужен доступ к systemd-journal
+User=root
+# агент ничего не пишет вне очереди при недоступном коллекторе
+StateDirectory=dsh-monitor
+StateDirectoryMode=0750
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

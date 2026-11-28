@@ -1,0 +1,25 @@
+[Unit]
+Description=dsh-monitor collector — приём снимков, сайт, SSH-консоль
+Documentation=file:/opt/dsh-monitor/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/dsh-monitor/collector/collector.py --config /etc/dsh-monitor/collector.json
+Restart=always
+RestartSec=5
+# сервису нужны ssh-клиент и каталог с ключами
+StateDirectory=dsh-monitor
+StateDirectoryMode=0750
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=yes
+# коллектор хранит приватные ключи и запускает ssh — не даём ему больше, чем нужно
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

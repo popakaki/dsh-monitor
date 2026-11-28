@@ -1,0 +1,8 @@
+{
+  "bind": "0.0.0.0",
+  "port": 8443,
+  "token": "ТОТ_ЖЕ_ТОКЕН_ЧТО_В_АГЕНТАХ",
+  "data": "/var/lib/dsh-monitor/data",
+  "stale_seconds": 180,
+  "refresh_seconds": 15
+}

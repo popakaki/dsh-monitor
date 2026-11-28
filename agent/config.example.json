@@ -1,0 +1,19 @@
+{
+  "url": "https://mon.example.com/ingest",
+  "token": "ЗАМЕНИТЕ_НА_ДЛИННЫЙ_СЛУЧАЙНЫЙ_ТОКЕН",
+  "interval": 60,
+  "timeout": 10,
+  "gzip": true,
+  "spool": "/var/lib/dsh-monitor/queue.jsonl",
+  "collect_access": true,
+  "tags": ["prod", "eu"],
+  "disks": ["/", "/var"],
+  "services": {
+    "watch": ["nginx", "postgresql", "ssh", "docker"],
+    "include_failed": true
+  },
+  "web": [
+    { "url": "https://example.com", "expect_status": 200, "expect_text": "Добро пожаловать" },
+    { "url": "https://api.example.com/healthz", "expect_status": 200, "expect_text": "\"ok\"" }
+  ]
+}

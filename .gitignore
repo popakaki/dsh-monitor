@@ -1,0 +1,30 @@
+# --- python ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# --- данные коллектора и агента (никогда в git) ---
+data/
+*.jsonl
+!docs/*.jsonl
+keys/
+*.key
+*.pub
+queue.jsonl
+audit.jsonl
+
+# --- реальные конфиги (в git только *.example.json) ---
+agent/agent.json
+collector/collector.json
+
+# --- редакторы и ОС ---
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# --- тесты/временное ---
+/tmp/
+*.log

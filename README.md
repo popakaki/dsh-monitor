@@ -1,0 +1,166 @@
+# dsh-monitor
+
+Мониторинг парка Linux-серверов: агент на каждом хосте отправляет снимок состояния
+на ваш коллектор, коллектор хранит историю и поднимает сайт с деталями по каждому
+серверу и SSH-доступом по ключам.
+
+Только стандартная библиотека Python 3.10+ — ни pip, ни сборки, ни бинарников.
+Агент — один файл, коллектор — три.
+
+```
+   хост 1 ─┐
+   хост 2 ─┼─ POST /ingest (JSON, gzip, Bearer) ─→ коллектор ─→ JSONL на диске
+   хост N ─┘                                          │
+                                                      ├─ GET /            сводка
+                                                      ├─ GET /host/<h>    детали + история
+                                                      ├─ GET /host/<h>/ssh консоль по ключу
+                                                      └─ GET /keys        ключи + журнал
+```
+
+## Что собирает агент
+
+| Блок | Данные | Источник |
+|---|---|---|
+| CPU | загрузка в % (дельта между опросами) | `/proc/stat` |
+| Load | 1/5/15 мин, число процессов | `/proc/loadavg` |
+| RAM | занято/всего, swap | `/proc/meminfo` |
+| Диски | занято по точкам монтирования из конфига | `statvfs` |
+| Сеть | rx/tx всего и бит/с | `/proc/net/dev` |
+| Службы | состояние из списка + **все упавшие** | `systemctl` |
+| Сайты | код ответа, задержка, наличие текста, **срок TLS** | HTTP(S)-проверки |
+| Доступы | активные сессии, неудачные SSH за 24 ч | `who -u`, `journalctl -u ssh` |
+| Хост | hostname, ОС, ядро, аптайм, версия агента | `/etc/os-release`, `/proc` |
+
+Если коллектор недоступен, снимки копятся в `/var/lib/dsh-monitor/queue.jsonl`
+(до 500 штук) и уходят при восстановлении связи.
+
+## Установка
+
+```sh
+# на коллекторе
+sudo sh install.sh collector
+sudo nano /etc/dsh-monitor/collector.json     # задайте token
+
+# на каждом наблюдаемом хосте
+sudo sh install.sh agent
+sudo nano /etc/dsh-monitor/agent.json         # url, token, что мониторить
+```
+
+### Установка из git одной командой
+
+Код клонируется в `/opt/dsh-monitor`, конфиги в `/etc/dsh-monitor` при повторной
+установке **не перезаписываются**:
+
+```sh
+# коллектор
+sudo sh install.sh collector https://github.com/USER/dsh-monitor.git
+
+# агент на каждом сервере
+sudo sh install.sh agent https://github.com/USER/dsh-monitor.git
+```
+
+Без клонирования репозитория вручную (bootstrap через curl):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/USER/dsh-monitor/main/install.sh \
+  | sudo sh -s -- agent https://github.com/USER/dsh-monitor.git
+```
+
+Обновление установленных хостов:
+
+```sh
+sudo sh /opt/dsh-monitor/update.sh --check   # что нового, без изменений
+sudo sh /opt/dsh-monitor/update.sh           # git pull + перезапуск сервисов
+```
+
+Проверка агента без отправки:
+
+```sh
+python3 /opt/dsh-monitor/agent/agent.py --config /etc/dsh-monitor/agent.json --dry-run
+```
+
+## Сайт
+
+* `/` — таблица хостов: CPU/RAM/диск, упавшие службы, битые сайты, сессии, SSH-fail, свежесть данных; просроченные хосты краснеют.
+* `/host/<имя>` — детальная страница: карточки, SVG-графики CPU и RAM за 24 ч, службы, проверки сайтов, диски, активные сессии, состояние SSH-ключа.
+* `/host/<имя>/ssh` — выполнение команд по SSH с ключом хоста, вывод и код возврата.
+* `/keys` — реестр ключей (хост, пользователь, адрес, порт) и последние записи журнала.
+
+## SSH-доступ и безопасность
+
+Ключи живут **только на коллекторе**: `data/keys/<host>.key`, права `0600`,
+в браузер никогда не отдаются. Команда выполняется как
+`ssh -i <key> -o BatchMode=yes -o StrictHostKeyChecking=accept-new user@host -- sh -lc '<команда>'`.
+Пароли и интерактив запрещены (BatchMode), поэтому запрос ввода не подвесит сервис.
+Каждая команда пишется в `data/audit.jsonl`.
+
+Это осознанно **не** полноценный терминал: без tty, `vim`/`htop`/`top` работать не
+будут, вывод команды ограничен 64 КБ. Для интерактивного шелла в браузере нужен
+отдельный компонент (`ttyd`, `gotty`, `sshpiper`) либо второй этап разработки с
+WebSocket и xterm.js.
+
+Обязательный минимум перед публикацией наружу:
+
+1. **Не выставляйте коллектор в интернет напрямую.** Только VPN (WireGuard) или
+   reverse-proxy с нормальной аутентификацией (OAuth2-proxy, Authelia) перед ним.
+2. Слушайте `127.0.0.1` (`"bind": "127.0.0.1"`) и проксируйте локально.
+3. Токен — 32+ случайных байта, один на коллектор; меняйте при утечке. Токен в URL
+   (`?token=`) нужен только для первого захода — дальше используется HttpOnly-cookie.
+4. Учётная запись в ssh-ключе — **не root**, а отдельный пользователь с `sudo` по
+   необходимости; в `authorized_keys` можно ограничить команды (`command="..."`) и
+   отключить port-forwarding (`no-port-forwarding,no-agent-forwarding`).
+5. Включайте SSH-консоль только тем, кому доверяете журнал: сейчас авторизация одна
+   (владелец токена), ролей нет.
+
+## API
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| POST | `/ingest` | приём снимка (Bearer) |
+| GET | `/api/hosts` | последний снимок каждого хоста |
+| GET | `/api/hosts/<h>` | последний снимок хоста целиком |
+| GET | `/api/hosts/<h>/history?hours=24` | история |
+| GET | `/api/keys` | реестр ключей (без приватной части) |
+| POST | `/api/keys` | `{host, user, port, address, key}` |
+| DELETE | `/api/keys/<h>` | удалить ключ |
+| POST | `/api/ssh/<h>/run` | `{command}` → `{ok, code, stdout, stderr, ms}` |
+| GET | `/api/audit?limit=50` | журнал SSH |
+| GET | `/healthz` | живость |
+
+## Схема снимка
+
+```json
+{
+  "schema": 1, "sent_at": "2026-11-28T08:47:17+00:00", "received_at": "...",
+  "host":  {"hostname": "web1", "kernel": "6.8.0", "os": "Ubuntu 24.04", "arch": "x86_64",
+            "uptime_s": 86400, "agent_version": "1.0.0"},
+  "cpu":   {"used_pct": 23.4, "cores": 4},
+  "load":  {"1m": 0.5, "5m": 0.4, "15m": 0.3},
+  "memory":{"total_bytes": 0, "used_bytes": 0, "used_pct": 37.5, "swap_used_pct": 0.0},
+  "disks": [{"mount": "/", "total_bytes": 0, "used_bytes": 0, "used_pct": 40.0}],
+  "network":{"rx_bytes": 0, "tx_bytes": 0, "rx_bps": 1200, "tx_bps": 800},
+  "services":{"total": 2, "failed": 1,
+              "items": [{"name": "nginx.service", "active": "active", "sub": "running", "restarts": 0}]},
+  "web":   [{"url": "https://example.com", "ok": true, "status": 200, "ms": 120,
+             "error": "", "tls_days": 60}],
+  "access":{"active": [{"user": "root", "tty": "pts/0", "from": "1.2.3.4", "since": "10:00"}],
+            "active_count": 1, "failed_24h": 7},
+  "tags": ["prod"]
+}
+```
+
+## Ограничения текущей версии
+
+* Нет алертов (порогов и уведомлений) — только данные и просмотр.
+* Нет авторизации по пользователям: один токен на коллектор.
+* Нет приёма системных метрик из `/proc/diskstats`, conntrack, SMART-состояния диска.
+* История хранится JSONL-файлами по дням; для больших парков нужен переход на
+  SQLite/Postgres и ротация.
+* SSH-консоль без tty и без стриминга вывода.
+
+## Проверено
+
+Локальный прогон коллектора и агента (симуляция снимка): приём с Bearer → `401`
+без токена, `200` с токеном; `/api/hosts`, `/api/hosts/<h>/history`, HTML-страницы,
+сохранение ключа с `0600`, выполнение команды через `ssh` (ошибка соединения
+корректно возвращается в `stderr`, код 255) и запись в `audit.jsonl`.
