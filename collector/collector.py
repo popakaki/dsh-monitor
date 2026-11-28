@@ -43,7 +43,7 @@ import terminal
 import ssh as sshmod
 import actions
 
-VERSION = "1.8.0"
+VERSION = "1.8.1"
 SAFE_HOST = re.compile(r"[^A-Za-z0-9._-]+")
 COOKIE_NAME = "dsh_mon_token"
 LOOPBACK_BINDS = {"127.0.0.1", "::1", "localhost"}
@@ -295,12 +295,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
         self.send_header("Content-Security-Policy",
                          "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
-                         "script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'")
+                         "script-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; frame-ancestors 'self'")
         if self.headers.get("X-Forwarded-Proto", "").lower() == "https":
             self.send_header("Strict-Transport-Security", "max-age=31536000")
         for key, value in (headers or {}).items():

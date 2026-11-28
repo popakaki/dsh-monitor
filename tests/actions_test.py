@@ -143,6 +143,8 @@ def main() -> int:
                        {"action.blocked", "ssh.run"} <= kinds, str(sorted(kinds))))
 
         status, page = call(base + "/host/h1", headers=auth)
+        checks.append(("страница хоста не рвёт сессию meta refresh",
+                       'http-equiv="refresh"' not in page, ""))
         checks.append(("страница хоста разбита на табы",
                        'class="tabs"' in page and "data-tab=" in page
                        and "panel-disk" in page and "panel-terminal" in page,

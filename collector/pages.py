@@ -270,15 +270,20 @@ def host_page(host: str, snap: dict, samples: list[dict], has_key: bool, key_inf
 
 <script>
 const HOST = '{esc(host)}';
+let currentTab = 'overview';
 
 function showTab(key) {{
   const known = new Set([...document.querySelectorAll('.tab')].map(t => t.dataset.tab));
   if (!known.has(key)) key = 'overview';
+  currentTab = key;
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === key));
   document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'panel-' + key));
   const frame = document.getElementById('termframe');
   if (key === 'terminal' && frame && !frame.src) {{ frame.src = frame.dataset.src; }}
 }}
+// Данные обновляем сами, а не <meta refresh>: тот перезагружал страницу вместе
+// с iframe терминала и рвал сессию. На вкладке терминала не обновляем вовсе.
+setInterval(() => {{ if (currentTab !== 'terminal') location.reload(); }}, 30000);
 document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', (e) => {{
   e.preventDefault();
   const key = t.dataset.tab;
@@ -309,7 +314,7 @@ async function act(action, unit) {{
 }}
 </script>
 """
-    return page(f"{host} · dsh-monitor", body, refresh=30)
+    return page(f"{host} · dsh-monitor", body)
 
 
 def ssh_page(host: str, key_info: dict | None) -> str:

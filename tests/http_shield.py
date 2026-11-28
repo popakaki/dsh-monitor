@@ -94,6 +94,15 @@ def main() -> int:
         status, body, _ = call(base + "/metrics", headers=auth)
         checks.append(("/metrics exposition", status == 200 and "dsh_monitor_" in body, body[:40]))
 
+        # терминал живёт в iframe той же страницы, а его WS идёт по wss
+        status, page, headers = call(f"{base}/?token={TOKEN}")
+        csp = headers.get("Content-Security-Policy", "")
+        checks.append(("iframe своей страницы разрешён",
+                       headers.get("X-Frame-Options") == "SAMEORIGIN"
+                       and "frame-ancestors 'self'" in csp, headers.get("X-Frame-Options", "")))
+        checks.append(("CSP разрешает websocket для терминала",
+                       "ws:" in csp and "wss:" in csp, csp[:80]))
+
         for path in ("/host/../../etc/passwd",
                      "/api/hosts/%2e%2e%2f%2e%2e%2fetc/passwd",
                      "/host/..%2f..%2fetc/passwd"):
