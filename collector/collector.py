@@ -28,6 +28,7 @@ import argparse
 import gzip
 import hmac
 import json
+import os
 import re
 import threading
 import time
@@ -40,7 +41,7 @@ import pages
 import ssh as sshmod
 import actions
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 SAFE_HOST = re.compile(r"[^A-Za-z0-9._-]+")
 COOKIE_NAME = "dsh_mon_token"
 LOOPBACK_BINDS = {"127.0.0.1", "::1", "localhost"}
@@ -434,7 +435,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/healthz":
             return self._json(200, {"ok": True, "hosts": len(known_hosts(self.data_dir)),
-                                    "version": VERSION, "at": now_iso()})
+                                    "version": VERSION, "at": now_iso(), "pid": os.getpid()})
 
         if not self._authorized():
             return self._deny_page(429 if self._limited() else 401)

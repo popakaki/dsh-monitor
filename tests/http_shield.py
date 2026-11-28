@@ -53,7 +53,12 @@ def main() -> int:
         data = Path.home() / "dshmon-shield"
     subprocess.run([sys.executable, "-c", "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)",
                     str(data)], check=False)
-    port = 18081
+    # свободный порт у ОС: фиксированный может быть занят, и тогда тест проверяет
+    # не наш коллектор — источник ложных флейков
+    import socket
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
     proc = subprocess.Popen([sys.executable, str(ROOT / "collector" / "collector.py"),
                              "--data", str(data), "--port", str(port),
                              "--token", TOKEN, "--bind", "127.0.0.1"],
@@ -62,12 +67,20 @@ def main() -> int:
     auth = {"Authorization": f"Bearer {TOKEN}"}
     try:
         for _ in range(50):
-            if call(base + "/healthz")[0] == 200:
+            status, body, _ = call(base + "/healthz")
+            if status == 200:
                 break
+            if proc.poll() is not None:
+                print("collector exited:", (proc.stderr.read() or b"").decode("utf-8", "replace")[-400:])
+                return 1
             time.sleep(0.1)
         else:
             print("collector did not start")
             return 1
+
+        health = json.loads(body)
+        checks.append(("answers come from our process", health.get("pid") == proc.pid,
+                       f"healthz pid={health.get('pid')} child={proc.pid}"))
 
         checks.append(("page without token -> 401", call(base + "/")[0] == 401, ""))
         checks.append(("healthz open", call(base + "/healthz")[0] == 200, ""))
