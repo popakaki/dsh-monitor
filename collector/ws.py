@@ -91,6 +91,51 @@ def recv_frame(rfile) -> tuple[int, bytes] | None:
     return opcode, payload  # фрагментацию не собираем: терминал шлёт мелкими кадрами
 
 
+def _recv_exactly_sock(sock, count: int) -> bytes | None:
+    data = b""
+    while len(data) < count:
+        chunk = sock.recv(count - len(data))
+        if not chunk:
+            return None
+        data += chunk
+    return data
+
+
+def recv_frame_sock(sock) -> tuple[int, bytes] | None:
+    """То же, что recv_frame, но читает прямо из сокета.
+
+    Нужно там, где чередуются таймауты и чтение: буферизованный rfile на таймауте
+    возвращает пустые байты и выглядит как EOF, из-за чего соединение закрывалось.
+    """
+    header = _recv_exactly_sock(sock, 2)
+    if header is None:
+        return None
+    opcode = header[0] & 0x0F
+    masked = header[1] & 0x80
+    length = header[1] & 0x7F
+    if length == 126:
+        extra = _recv_exactly_sock(sock, 2)
+        if extra is None:
+            return None
+        length = struct.unpack("!H", extra)[0]
+    elif length == 127:
+        extra = _recv_exactly_sock(sock, 8)
+        if extra is None:
+            return None
+        length = struct.unpack("!Q", extra)[0]
+    if length > MAX_FRAME:
+        return None
+    mask = _recv_exactly_sock(sock, 4) if masked else b""
+    if masked and mask is None:
+        return None
+    payload = _recv_exactly_sock(sock, length) if length else b""
+    if payload is None:
+        return None
+    if masked:
+        payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    return opcode, payload
+
+
 def send_frame(wfile, opcode: int, payload: bytes = b"") -> bool:
     header = bytearray()
     header.append(0x80 | opcode)

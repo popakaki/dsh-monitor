@@ -109,11 +109,37 @@ def read_until(sock: socket.socket, marker: bytes, deadline: float = 8.0) -> byt
             opcode, payload = recv_frame(sock, timeout=1.0)
         except (TimeoutError, OSError):
             continue
-        if opcode is None:
+        if opcode is None or opcode == 0x8:
             break
         if opcode in (0x2, 0x1, 0x0):
             data += payload
     return data
+
+
+def drain(sock: socket.socket, quiet: float = 0.4) -> bytes:
+    """Съесть всё, что уже прилетело: в PTY ввод эхо-отдаётся дважды (строковый
+    режим + программа), и хвост может прийти уже после следующей отправки."""
+    data = b""
+    while True:
+        try:
+            opcode, payload = recv_frame(sock, timeout=quiet)
+        except (TimeoutError, OSError):
+            return data
+        if opcode is None or opcode == 0x8:
+            return data
+        data += payload
+
+
+def expect(sock: socket.socket, marker: bytes, deadline: float = 8.0) -> bytes:
+    """Сначала собираем уже пришедшее, затем ждём маркер в остатке.
+
+    Важно: слитые байты не выбрасываем — иначе первый же drain съест баннер
+    и проверка «процесс стартовал» ложно провалится.
+    """
+    data = drain(sock)
+    if marker in data:
+        return data
+    return data + read_until(sock, marker, deadline)
 
 
 def main() -> int:
@@ -166,16 +192,16 @@ def main() -> int:
         checks.append(("рукопожатие WS → 101", "101" in status_line, status_line))
         checks.append(("Sec-WebSocket-Accept корректен", expected in head, ""))
 
-        wait = read_until(sock, b"TERM READY")
+        wait = expect(sock, b"TERM READY")
         checks.append(("процесс стартовал и печатает", b"TERM READY" in wait, wait[:60].decode("utf-8", "replace")))
 
         send_client_frame(sock, 0x2, b"ping-42\n")
-        echoed = read_until(sock, b"ping-42")
+        echoed = expect(sock, b"ping-42")
         checks.append(("ввод доходит и возвращается", b"ping-42" in echoed, echoed[:80].decode("utf-8", "replace")))
 
         send_client_frame(sock, 0x1, json.dumps({"t": "resize", "c": 120, "r": 40}).encode())
         send_client_frame(sock, 0x2, b"after-resize\n")
-        after = read_until(sock, b"after-resize")
+        after = expect(sock, b"after-resize")
         checks.append(("resize не ломает сессию", b"after-resize" in after, after[:80].decode("utf-8", "replace")))
 
         sock2, status_line2, _, _ = ws_connect("127.0.0.1", port, "/term/local/ws", "wrong-token")

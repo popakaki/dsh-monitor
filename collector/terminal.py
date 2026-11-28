@@ -71,10 +71,16 @@ def _set_winsize(fd: int, cols: int, rows: int) -> None:
 
 
 def _serve_pipes(handler, proc: subprocess.Popen, stats: dict) -> None:
-    """Без pty (Windows): select с пайпами не работает, поэтому два потока."""
+    """Без pty (Windows): select с пайпами не работает, поэтому потоки.
+
+    Сокет держим блокирующим и читаем кадры в отдельном потоке: иначе таймаут
+    посреди кадра рвёт синхронизацию парсера.
+    """
+    import queue
     import threading
 
     stop = threading.Event()
+    inbound: queue.Queue[bytes] = queue.Queue()
 
     def pump_output() -> None:
         while not stop.is_set():
@@ -88,17 +94,12 @@ def _serve_pipes(handler, proc: subprocess.Popen, stats: dict) -> None:
                 break
         stop.set()
 
-    reader = threading.Thread(target=pump_output, daemon=True)
-    reader.start()
-    handler.connection.settimeout(0.5)
-    try:
+    def pump_input() -> None:
+        sock = handler.connection
+        sock.settimeout(None)
         while not stop.is_set():
             try:
-                frame = ws.recv_frame(handler.rfile)
-            except (TimeoutError, socket.timeout):
-                if proc.poll() is not None:
-                    break
-                continue
+                frame = ws.recv_frame_sock(sock)
             except OSError:
                 break
             if frame is None:
@@ -119,14 +120,30 @@ def _serve_pipes(handler, proc: subprocess.Popen, stats: dict) -> None:
                     stats["rows"] = int(control.get("r", stats["rows"]))
                 continue
             if opcode in (ws.OP_BINARY, ws.OP_CONT) and payload:
-                try:
-                    proc.stdin.write(payload)
-                    proc.stdin.flush()
-                except (OSError, ValueError):
+                inbound.put(payload)
+        stop.set()
+
+    out_thread = threading.Thread(target=pump_output, daemon=True)
+    in_thread = threading.Thread(target=pump_input, daemon=True)
+    out_thread.start()
+    in_thread.start()
+    try:
+        while not stop.is_set():
+            try:
+                payload = inbound.get(timeout=0.2)
+            except queue.Empty:
+                if proc.poll() is not None:
                     break
+                continue
+            try:
+                proc.stdin.write(payload)
+                proc.stdin.flush()
+            except (OSError, ValueError):
+                break
     finally:
         stop.set()
-        reader.join(timeout=2)
+        out_thread.join(timeout=2)
+        in_thread.join(timeout=2)
 
 
 def serve(handler, data_dir: Path, host: str, command_override: list[str] | None = None) -> None:
@@ -176,7 +193,7 @@ def serve(handler, data_dir: Path, host: str, command_override: list[str] | None
                     if not ws.send_binary(handler.wfile, chunk):
                         break
                 if sock in readable:
-                    frame = ws.recv_frame(handler.rfile)
+                    frame = ws.recv_frame_sock(handler.connection)
                     if frame is None:
                         break
                     opcode, payload = frame

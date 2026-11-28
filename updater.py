@@ -50,7 +50,7 @@ except ImportError:  # pragma: no cover
 def is_root() -> bool:
     return hasattr(os, "geteuid") and os.geteuid() == 0
 
-VERSION = "1.6.2"
+VERSION = "1.6.3"
 DEFAULT_UNITS = ("dsh-monitor-collector", "dsh-monitor-agent")
 TAG_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$")
 EXIT_NO_UPDATE = 0
