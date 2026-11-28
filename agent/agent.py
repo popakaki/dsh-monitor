@@ -44,7 +44,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 SPOOL_LIMIT = 500
 WEB_WORKERS = 8
 WEB_BUDGET_S = 25.0

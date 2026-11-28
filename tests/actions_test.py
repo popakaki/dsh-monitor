@@ -57,7 +57,14 @@ def main() -> int:
     data = Path.home() / "dshmon-actions" if sys.platform == "win32" else Path("/tmp/dshmon-actions")
     subprocess.run([sys.executable, "-c", "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)",
                     str(data)], check=False)
-    port = 18082
+
+    # свободный порт берём у ОС: фиксированный номер может быть занят чужим
+    # процессом, и тогда тест проверяет не свой коллектор — источник ложных флейков
+    import socket
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
     proc = subprocess.Popen([sys.executable, str(ROOT / "collector" / "collector.py"),
                              "--data", str(data), "--port", str(port), "--token", TOKEN,
                              "--bind", "127.0.0.1", "--simulate-ssh"],
@@ -67,12 +74,20 @@ def main() -> int:
     json_headers = {**auth, "Content-Type": "application/json"}
     try:
         for _ in range(50):
-            if call(base + "/healthz")[0] == 200:
+            status, body = call(base + "/healthz")
+            if status == 200:
                 break
+            if proc.poll() is not None:
+                print("collector exited:", (proc.stderr.read() or b"").decode("utf-8", "replace")[-500:])
+                return 1
             time.sleep(0.1)
         else:
             print("collector did not start")
             return 1
+
+        health = json.loads(body)
+        checks.append(("на запросы отвечает именно наш процесс",
+                       health.get("pid") == proc.pid, f"healthz pid={health.get('pid')} child={proc.pid}"))
 
         status, _ = call(base + "/api/actions/nokey/run", "POST",
                          {"action": "service.restart", "unit": "nginx.service", "confirm": "nokey"},

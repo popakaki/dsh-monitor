@@ -24,6 +24,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import threading
 import time
@@ -43,8 +44,34 @@ ACTIONS: dict[str, dict] = {
                     "cooldown": 300, "confirm": True},
 }
 
-_last: dict[str, float] = {}
 _lock = threading.Lock()
+STATE_FILE = "actions-state.json"
+
+
+def _state_path(data_dir: Path) -> Path:
+    return data_dir / STATE_FILE
+
+
+def _load_state(data_dir: Path) -> dict:
+    """Кулдаун переживает перезапуск коллектора: иначе reboot-шторм возможен
+    сразу после рестарта сервиса мониторинга."""
+    path = _state_path(data_dir)
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8")).get("cooldowns", {})
+    except (ValueError, OSError):
+        return {}
+
+
+def _save_state(data_dir: Path, cooldowns: dict) -> None:
+    path = _state_path(data_dir)
+    tmp = path.with_suffix(".tmp")
+    try:
+        tmp.write_text(json.dumps({"cooldowns": cooldowns}, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        pass
 
 
 def sudoers_snippet(user: str = "dsh-monitor-ops", units: list[str] | None = None) -> str:
@@ -79,21 +106,30 @@ def build(action: str, unit: str | None) -> tuple[str | None, str | None]:
     return spec["template"], None
 
 
-def cooldown_left(host: str, action: str) -> tuple[int, float]:
-    """(сколько ждать, возраст последней метки в секундах)."""
+def cooldown_left(data_dir: Path, host: str, action: str) -> tuple[int, float]:
+    """(сколько ждать, возраст последней метки в секундах) — по wall-clock, чтобы
+    состояние было осмысленным и после перезапуска процесса."""
     spec = ACTIONS.get(action) or {}
     window = int(spec.get("cooldown", 60))
+    key = f"{host}|{action}"
     with _lock:
-        last = _last.get(f"{host}|{action}")
-    if last is None:
+        cooldowns = _load_state(data_dir)
+    stamp = cooldowns.get(key)
+    if stamp is None:
         return 0, 0.0
-    waited = time.monotonic() - last
+    waited = time.time() - float(stamp)
     return max(0, int(window - waited)), round(waited, 1)
 
 
-def _mark(host: str, action: str) -> None:
+def _mark(data_dir: Path, host: str, action: str) -> None:
+    key = f"{host}|{action}"
     with _lock:
-        _last[f"{host}|{action}"] = time.monotonic()
+        cooldowns = _load_state(data_dir)
+        # чистим записи старше суток, чтобы файл не рос
+        now = time.time()
+        cooldowns = {k: v for k, v in cooldowns.items() if now - float(v) < 86400}
+        cooldowns[key] = now
+        _save_state(data_dir, cooldowns)
 
 
 def run(data_dir: Path, host: str, action: str, unit: str | None = None,
@@ -111,7 +147,7 @@ def run(data_dir: Path, host: str, action: str, unit: str | None = None,
     if error:
         return {"ok": False, "error": error}
 
-    left, waited = cooldown_left(host, action)
+    left, waited = cooldown_left(data_dir, host, action)
     if left:
         detail = {"event": "action.blocked", "host": host, "action": action, "unit": unit,
                   "reason": f"cooldown {left}s", "age_s": waited, "pid": __import__("os").getpid(),
@@ -125,7 +161,7 @@ def run(data_dir: Path, host: str, action: str, unit: str | None = None,
     if not sshmod.target_of(data_dir, host):
         return {"ok": False, "error": "для хоста не заведён SSH-ключ"}
 
-    _mark(host, action)
+    _mark(data_dir, host, action)
     sshmod.audit(data_dir, {"event": "action.mark", "host": host, "action": action, "unit": unit,
                             "actor": actor})
     result = sshmod.run_command(data_dir, host, command, timeout=60, actor=actor,
@@ -163,7 +199,6 @@ def history(data_dir: Path, limit: int = 50) -> list[dict]:
     events: list[dict] = []
     if not log.exists():
         return events
-    import json
     for line in log.read_text(encoding="utf-8", errors="replace").splitlines()[-limit * 4:]:
         try:
             event = json.loads(line)
