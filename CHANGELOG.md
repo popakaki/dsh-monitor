@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.7.2 — 2026-11-29
+
+Анализ диска вынесен в отдельный root-таймер: агент остаётся в песочнице.
+
+* Причина: systemd выставляет 
+o_new_privs при почти любом sandbox-флаге
+  (PrivateDevices, ProtectKernel*, RestrictNamespaces, LockPersonality),
+  и sudo -n внутри юнита перестаёт работать — анализ молча возвращал пустоту.
+  Отключать hardening у сетевого демона ради du — неправильный размен.
+* Новая схема: dsh-monitor-diskprobe.service (root, oneshot, без сети, с
+  IOSchedulingClass=idle и Nice=10) по таймеру раз в 6 часов считает
+  разбивку и пишет /var/lib/dsh-monitor/disk-analysis.json. Агент только
+  читает готовый файл — никакого sudo, NoNewPrivileges=yes вернулся в юнит.
+* gent.py --disk-probe — режим «только анализ, без отправки», его и запускает
+  таймер. StateDirectory в юните анализа намеренно не задан: иначе systemd
+  сменил бы владельца каталога на root и сломал запись очереди агента.
+* sudoers для агента больше не нужен: правило /etc/sudoers.d/dsh-monitor-disk
+  удаляется при обновлении.
+* install.sh ставит таймер, uninstall.sh его снимает.
+* Версии: 1.7.2.
+
 ## 1.7.1 — 2026-11-29
 
 Анализ диска: только `du`, без `find` в sudoers.

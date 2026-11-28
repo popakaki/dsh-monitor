@@ -98,6 +98,10 @@ else
     chmod 0640 "$CONF/agent.json"
     chown root:"$RUN_USER" "$CONF/agent.json"
     install_unit dsh-monitor-agent.service
+    install -m 644 "$PREFIX/deploy/dsh-monitor-diskprobe.service" /etc/systemd/system/
+    install -m 644 "$PREFIX/deploy/dsh-monitor-diskprobe.timer" /etc/systemd/system/
+    systemctl daemon-reload
+    systemctl enable --now dsh-monitor-diskprobe.timer >/dev/null 2>&1 || true
     systemctl enable --now dsh-monitor-agent
     say ""
     say "агент запущен. Заполните $CONF/agent.json (url, token, что мониторить), затем:"

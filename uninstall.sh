@@ -23,6 +23,12 @@ for unit in dsh-monitor-collector dsh-monitor-agent; do
     fi
 done
 
+if systemctl list-unit-files dsh-monitor-diskprobe.timer >/dev/null 2>&1; then
+    systemctl disable --now dsh-monitor-diskprobe.timer 2>/dev/null || true
+    rm -f /etc/systemd/system/dsh-monitor-diskprobe.timer /etc/systemd/system/dsh-monitor-diskprobe.service
+    printf 'снят анализ диска (dsh-monitor-diskprobe)\n'
+fi
+
 if systemctl list-unit-files dsh-monitor-updater.timer >/dev/null 2>&1; then
     systemctl disable --now dsh-monitor-updater.timer 2>/dev/null || true
     rm -f /etc/systemd/system/dsh-monitor-updater.timer /etc/systemd/system/dsh-monitor-updater.service

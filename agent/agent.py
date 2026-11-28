@@ -44,7 +44,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.7.1"
+VERSION = "1.7.2"
 SPOOL_LIMIT = 500
 WEB_WORKERS = 8
 WEB_BUDGET_S = 25.0
@@ -593,14 +593,42 @@ def load_config(path: str) -> dict:
         return validate_config(json.load(fh))
 
 
+def write_analysis_file(config: dict, path: Path) -> dict:
+    """Считает анализ и атомарно пишет его в файл (для отдельного root-таймера)."""
+    analysis = disk_analysis(config)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(analysis, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+    return analysis
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="dsh-monitor-agent")
     ap.add_argument("--config", default="/etc/dsh-monitor/agent.json")
     ap.add_argument("--once", action="store_true", help="один цикл и выход")
     ap.add_argument("--dry-run", action="store_true", help="не отправлять, напечатать JSON")
     ap.add_argument("--simulate", action="store_true", help="payload без /proc (для тестов)")
+    ap.add_argument("--disk-probe", action="store_true",
+                    help="только анализ диска (запускается root-таймером, без сети)")
     ap.add_argument("--version", action="version", version=VERSION)
     args = ap.parse_args()
+
+    if args.disk_probe:
+        if args.simulate:
+            config = {"disk_analysis": {"enabled": True, "paths": ["/"], "use_sudo": False}}
+            cache = Path(os.environ.get("DSH_ANALYSIS_CACHE", "/tmp/disk-analysis.json"))
+        else:
+            config = load_config(args.config)
+            cache = Path(config.get("analysis_cache")
+                         or (Path(config.get("spool", "/var/lib/dsh-monitor/queue.jsonl")).parent
+                             / "disk-analysis.json"))
+        analysis = write_analysis_file(config, cache)
+        print(json.dumps({"written": str(cache), "at": analysis["at"],
+                          "paths": len(analysis["paths"]),
+                          "files": len(analysis["largest_files"]),
+                          "partial": analysis["partial"]}, ensure_ascii=False))
+        return 0
 
     if args.simulate:
         config = {"url": "http://127.0.0.1:18080/ingest", "token": "", "interval": 60,

@@ -16,6 +16,9 @@ Group=dsh-monitor
 SupplementaryGroups=systemd-journal
 StateDirectory=dsh-monitor
 StateDirectoryMode=0750
+# Демон полностью в песочнице: root ему не нужен, sudo не используется.
+# Анализ диска делает отдельный root-таймер dsh-monitor-diskprobe (см. README):
+# почти любой sandbox-флаг systemd включает no_new_privs, который ломает sudo.
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only

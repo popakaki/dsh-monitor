@@ -1,0 +1,13 @@
+[Unit]
+Description=Периодический анализ занятого места dsh-monitor
+Documentation=file:/opt/dsh-monitor/README.md
+
+[Timer]
+OnBootSec=15min
+OnUnitActiveSec=6h
+RandomizedDelaySec=20min
+Persistent=true
+Unit=dsh-monitor-diskprobe.service
+
+[Install]
+WantedBy=timers.target

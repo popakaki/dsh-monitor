@@ -38,6 +38,28 @@ jobs:
       - name: Самообновление (локальный bare-remote, теги, отказы, откат)
         run: python tests/updater_test.py
 
+- name: Анализ диска: root-режим probe пишет файл (настоящий du)
+        run: |
+          set -eu
+          mkdir -p /tmp/probe/{a,b}
+          head -c 3000000 /dev/zero > /tmp/probe/a/big.bin
+          python - <<'PY'
+          import json
+          json.dump({"disk_analysis": {"enabled": True, "paths": ["/tmp/probe"], "top": 5,
+                                       "largest_files": True, "largest_threshold": "1M",
+                                       "largest_count": 5, "use_sudo": False}},
+                    open('/tmp/probe-cfg.json', 'w'))
+          PY
+          DSH_ANALYSIS_CACHE=/tmp/probe-out.json python agent/agent.py --disk-probe --config /tmp/probe-cfg.json
+          python - <<'PY'
+          import json
+          d = json.load(open('/tmp/probe-out.json'))
+          entries = d["paths"]["/tmp/probe"]
+          assert entries and entries[0]["bytes"] > 0, entries
+          assert any("big.bin" in f["path"] for f in d["largest_files"]), d["largest_files"]
+          print("probe ok:", entries[0])
+          PY
+
       - name: Анализ диска (парсеры du/find/journal/docker, рендер)
         run: python tests/disk_test.py
 

@@ -1,0 +1,22 @@
+[Unit]
+Description=dsh-monitor disk probe — разбивка занятого места (du по каталогам)
+Documentation=file:/opt/dsh-monitor/README.md
+
+[Service]
+Type=oneshot
+# Запускается от root по таймеру: агенту-демону root не нужен и опасен,
+# а ему самому — вредно: любой sandbox-флаг systemd включает no_new_privs и
+# ломает sudo. Здесь один процесс, только чтение, без сети.
+User=root
+ExecStart=/usr/bin/python3 /opt/dsh-monitor/agent/agent.py --disk-probe --config /etc/dsh-monitor/agent.json
+# StateDirectory здесь НЕ используется: systemd переcоздал бы /var/lib/dsh-monitor
+# с владельцем root и сломал бы запись очереди агента (dsh-monitor).
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/var/lib/dsh-monitor
+TimeoutStartSec=15min
+Nice=10
+IOSchedulingClass=idle
