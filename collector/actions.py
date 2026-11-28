@@ -79,13 +79,16 @@ def build(action: str, unit: str | None) -> tuple[str | None, str | None]:
     return spec["template"], None
 
 
-def cooldown_left(host: str, action: str) -> int:
+def cooldown_left(host: str, action: str) -> tuple[int, float]:
+    """(сколько ждать, возраст последней метки в секундах)."""
     spec = ACTIONS.get(action) or {}
     window = int(spec.get("cooldown", 60))
     with _lock:
-        last = _last.get(f"{host}|{action}", 0.0)
-    left = int(window - (time.monotonic() - last))
-    return max(0, left)
+        last = _last.get(f"{host}|{action}")
+    if last is None:
+        return 0, 0.0
+    waited = time.monotonic() - last
+    return max(0, int(window - waited)), round(waited, 1)
 
 
 def _mark(host: str, action: str) -> None:
@@ -108,11 +111,14 @@ def run(data_dir: Path, host: str, action: str, unit: str | None = None,
     if error:
         return {"ok": False, "error": error}
 
-    left = cooldown_left(host, action)
+    left, waited = cooldown_left(host, action)
     if left:
-        sshmod.audit(data_dir, {"event": "action.blocked", "host": host, "action": action,
-                                "unit": unit, "reason": f"cooldown {left}s", "actor": actor})
-        return {"ok": False, "error": f"слишком часто: повторите через {left} с", "retry_after": left}
+        detail = {"event": "action.blocked", "host": host, "action": action, "unit": unit,
+                  "reason": f"cooldown {left}s", "age_s": waited, "pid": __import__("os").getpid(),
+                  "actor": actor}
+        sshmod.audit(data_dir, detail)
+        return {"ok": False, "error": f"слишком часто: повторите через {left} с",
+                "retry_after": left, "last_action_age_s": waited}
 
     # simulate отключает только вызов ssh, но не проверку, что хост управляем:
     # иначе тесты и демо подтверждали бы поведение, которого в бою нет
@@ -120,6 +126,8 @@ def run(data_dir: Path, host: str, action: str, unit: str | None = None,
         return {"ok": False, "error": "для хоста не заведён SSH-ключ"}
 
     _mark(host, action)
+    sshmod.audit(data_dir, {"event": "action.mark", "host": host, "action": action, "unit": unit,
+                            "actor": actor})
     result = sshmod.run_command(data_dir, host, command, timeout=60, actor=actor,
                                 simulate=simulate)
     payload = {"ok": bool(result.get("ok")), "action": action, "unit": unit,
