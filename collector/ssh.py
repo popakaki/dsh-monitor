@@ -128,9 +128,9 @@ def build_command(target: dict, command: str, data_dir: Path | None = None) -> l
 
 
 def run_command(data_dir: Path, host: str, command: str, timeout: int = DEFAULT_TIMEOUT,
-                actor: str = "owner") -> dict:
+                actor: str = "owner", simulate: bool = False) -> dict:
     target = target_of(data_dir, host)
-    if not target:
+    if not target and not simulate:
         return {"ok": False, "error": "для этого хоста не заведён SSH-ключ", "host": host}
     command = (command or "").strip()
     if not command:
@@ -139,6 +139,13 @@ def run_command(data_dir: Path, host: str, command: str, timeout: int = DEFAULT_
         return {"ok": False, "error": "команда слишком длинная", "host": host}
 
     started = time.monotonic()
+    if simulate:
+        # режим проверки интерфейса без реального ssh (CI, локальные тесты)
+        result = {"ok": True, "code": 0, "stdout": "active\n", "stderr": "",
+                  "ms": 1, "host": host, "command": command, "simulated": True}
+        audit(data_dir, {"event": "ssh.run", "host": host, "actor": actor, "command": command,
+                         "code": 0, "ok": True, "ms": 1, "simulated": True})
+        return result
     try:
         proc = subprocess.run(build_command(target, command, data_dir), capture_output=True, text=True,
                               timeout=timeout, check=False)

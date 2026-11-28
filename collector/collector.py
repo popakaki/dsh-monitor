@@ -38,8 +38,9 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 import pages
 import ssh as sshmod
+import actions
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 SAFE_HOST = re.compile(r"[^A-Za-z0-9._-]+")
 COOKIE_NAME = "dsh_mon_token"
 LOOPBACK_BINDS = {"127.0.0.1", "::1", "localhost"}
@@ -221,6 +222,7 @@ class Handler(BaseHTTPRequestHandler):
     stale_seconds: float
     refresh_seconds: float
     keep_days: int
+    simulate_ssh: bool = False
 
     def log_message(self, fmt: str, *args) -> None:
         pass
@@ -386,7 +388,28 @@ class Handler(BaseHTTPRequestHandler):
                 data = json.loads(raw.decode("utf-8"))
             except ValueError:
                 return self._json(400, {"error": "bad json"})
-            return self._json(200, sshmod.run_command(self.data_dir, host, str(data.get("command", ""))))
+            return self._json(200, sshmod.run_command(self.data_dir, host,
+                                                       str(data.get("command", "")),
+                                                       simulate=self.simulate_ssh))
+
+        if path.startswith("/api/actions/") and path.endswith("/run"):
+            host = safe_host(path[len("/api/actions/"):-len("/run")])
+            raw = self._read_body()
+            if raw is None:
+                return self._json(400, {"error": "bad body"})
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except ValueError:
+                return self._json(400, {"error": "bad json"})
+            snap = load_latest(self.data_dir, host) or {}
+            sessions = (snap.get("access") or {}).get("active_count") or 0
+            result = actions.run(self.data_dir, host,
+                                 action=str(data.get("action", "")),
+                                 unit=(str(data["unit"]) if data.get("unit") else None),
+                                 confirm=str(data.get("confirm", "")),
+                                 simulate=self.simulate_ssh,
+                                 active_sessions=sessions)
+            return self._json(200 if result.get("ok") else 400, result)
 
         return self._json(404, {"error": "not found"})
 
@@ -428,7 +451,8 @@ class Handler(BaseHTTPRequestHandler):
                 int(self.refresh_seconds)), extra_headers)
 
         if path == "/keys":
-            return self._html(200, pages.keys_page(sshmod.load_keys(self.data_dir)), extra_headers)
+            return self._html(200, pages.keys_page(sshmod.load_keys(self.data_dir),
+                                                   actions.sudoers_snippet()), extra_headers)
 
         if path == "/metrics":
             return self._send(200, prometheus(hosts_with_snapshots(self.data_dir),
@@ -523,6 +547,8 @@ def main() -> int:
     ap.add_argument("--port", type=int)
     ap.add_argument("--bind")
     ap.add_argument("--token")
+    ap.add_argument("--simulate-ssh", action="store_true",
+                    help="не вызывать ssh, отвечать как при успешной команде (тесты/демо)")
     ap.add_argument("--version", action="version", version=VERSION)
     args = ap.parse_args()
 
@@ -548,6 +574,7 @@ def main() -> int:
     Handler.stale_seconds = float(config.get("stale_seconds", 180))
     Handler.refresh_seconds = float(config.get("refresh_seconds", 15))
     Handler.keep_days = keep_days
+    Handler.simulate_ssh = bool(args.simulate_ssh or config.get("simulate_ssh", False))
 
     prune(data_dir, keep_days)
     threading.Thread(target=retention_loop, args=(data_dir, keep_days), daemon=True).start()

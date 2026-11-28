@@ -176,6 +176,38 @@ WebSocket и xterm.js.
 5. Включайте SSH-консоль только тем, кому доверяете журнал: сейчас авторизация одна
    (владелец токена), ролей нет.
 
+## Управление с сайта: службы и перезагрузка
+
+На странице хоста есть кнопки `restart/stop/start` у каждой службы и
+«Перезагрузить хост». Это **white-list**, а не произвольный shell:
+
+| Защита | Что делает |
+|---|---|
+| Только 4 действия | `service.restart`, `service.start`, `service.stop`, `host.reboot`; свободные команды — в отдельной SSH-консоли со своим аудитом |
+| Подтверждение именем хоста | в диалоге надо ввести имя хоста; сервер сверяет `confirm` с целью (отсекает и случайный клик, и CSRF) |
+| Валидация юнита | `^[A-Za-z0-9][A-Za-z0-9@._:-]{0,120}$` — `nginx; rm -rf /` отклоняется до формирования команды |
+| Кулдаун | службы 60 с, перезагрузка 300 с от повторов |
+| Проверка результата | для служб читается `systemctl is-active`; `ok: true` = служба действительно поднялась |
+| Аудит | `action.*` и `ssh.run` в `audit.jsonl`, видно на странице «Журнал» |
+| Без root-ключа | на цели достаточно обычного пользователя + `/etc/sudoers.d/dsh-monitor` (сниппет печатается на странице ключей) |
+
+Перезагрузка особенная: `systemctl reboot` обрывает SSH-сессию, поэтому код 255
+без `permission denied` считается успешно принятой командой. Факт перезагрузки
+подтверждает мониторинг — хост пропадает и возвращается с новым `boot_id`.
+Если на хосте есть активные сессии, ответ содержит предупреждение.
+
+Sudoers на целевом хосте (права `0440`, владелец root):
+
+```sudoers
+dsh-monitor-ops ALL=(root) NOPASSWD: /usr/bin/systemctl restart *
+dsh-monitor-ops ALL=(root) NOPASSWD: /usr/bin/systemctl start *
+dsh-monitor-ops ALL=(root) NOPASSWD: /usr/bin/systemctl stop *
+dsh-monitor-ops ALL=(root) NOPASSWD: /bin/systemctl reboot, /usr/bin/systemctl reboot
+```
+
+Для минимальных прав перечислите конкретные юниты вместо `*` (пример есть на
+странице «SSH-ключи»). Проверка: `sudo -n systemctl restart nginx`.
+
 ## API
 
 | Метод | Путь | Назначение |
@@ -188,6 +220,7 @@ WebSocket и xterm.js.
 | POST | `/api/keys` | `{host, user, port, address, key}` |
 | DELETE | `/api/keys/<h>` | удалить ключ |
 | POST | `/api/ssh/<h>/run` | `{command}` → `{ok, code, stdout, stderr, ms}` |
+| POST | `/api/actions/<h>/run` | `{action, unit?, confirm}` → white-list действие |
 | GET | `/api/audit?limit=50` | журнал SSH |
 | GET | `/healthz` | живость |
 

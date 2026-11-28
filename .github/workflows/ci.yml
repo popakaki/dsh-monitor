@@ -38,6 +38,9 @@ jobs:
       - name: Самообновление (локальный bare-remote, теги, отказы, откат)
         run: python tests/updater_test.py
 
+      - name: Действия (white-list, подтверждение, кулдаун, инъекции, аудит)
+        run: python tests/actions_test.py
+
       - name: Сквозной прогон — агент на настоящем /proc отправляет снимок
         run: |
           set -eu

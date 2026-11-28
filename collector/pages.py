@@ -28,6 +28,7 @@ CSS = """
  textarea,input{background:#11141a;border:1px solid #2b3040;color:#e6e6e6;border-radius:8px;padding:8px;font:13px ui-monospace,monospace;width:100%;box-sizing:border-box}
  button{background:#2a4a80;color:#fff;border:0;border-radius:8px;padding:8px 16px;font-size:13px;cursor:pointer;margin-top:8px}
  button.danger{background:#6d2a2a}
+ button.mini{background:#243247;padding:3px 9px;font-size:11px;margin:0 2px 0 0}
  .tag{display:inline-block;background:#1d2430;border:1px solid #2b3040;border-radius:6px;padding:1px 7px;font-size:11px;margin-left:6px}
 """
 
@@ -107,6 +108,16 @@ def summary_page(hosts: list[dict], stale_seconds: float, refresh: int) -> str:
     return page("dsh-monitor", body, refresh=refresh)
 
 
+def svc_buttons(unit) -> str:
+    """Кнопки управления одним юнитом. Юнит приходит из снимка и уже прошёл safe_host."""
+    if not unit:
+        return ""
+    name = esc(unit)
+    return (f"<button class='mini' onclick=\"act('service.restart','{name}')\">restart</button> "
+            f"<button class='mini' onclick=\"act('service.stop','{name}')\">stop</button> "
+            f"<button class='mini' onclick=\"act('service.start','{name}')\">start</button>")
+
+
 def host_page(host: str, snap: dict, samples: list[dict], has_key: bool, key_info: dict | None) -> str:
     host_meta = snap.get("host") or {}
     cpu = snap.get("cpu") or {}
@@ -129,9 +140,10 @@ def host_page(host: str, snap: dict, samples: list[dict], has_key: bool, key_inf
 
     svc_rows = "".join(
         f"<tr class='{'' if s.get('active') == 'active' else 'fail'}'><td>{esc(s.get('name'))}</td>"
-        f"<td>{esc(s.get('active'))}</td><td>{esc(s.get('sub'))}</td><td>{s.get('restarts', 0)}</td></tr>"
+        f"<td>{esc(s.get('active'))}</td><td>{esc(s.get('sub'))}</td><td>{s.get('restarts', 0)}</td>"
+        f"<td>{svc_buttons(s.get('name'))}</td></tr>"
         for s in services.get("items", [])
-    ) or "<tr><td colspan='4' class='muted'>нет служб в конфиге</td></tr>"
+    ) or "<tr><td colspan='5' class='muted'>нет служб в конфиге</td></tr>"
 
     web_rows = "".join(
         f"<tr class='{'' if w.get('ok') else 'fail'}'><td>{esc(w.get('url'))}</td><td>{w.get('status')}</td>"
@@ -180,6 +192,13 @@ def host_page(host: str, snap: dict, samples: list[dict], has_key: bool, key_inf
  <div class="card">SSH-fail 24ч<b class="{'warn' if access.get('failed_24h') else 'ok'}">{access.get('failed_24h', 0)}</b><small>сессий {access.get('active_count', 0)}</small></div>
 </div>
 
+<h2>Управление</h2>
+<p class="muted">Действия идут по SSH с ключом хоста и требуют sudoers на цели
+(готовый сниппет — на странице <a href="/keys">ключей</a>). Каждое действие
+подтверждается вводом имени хоста и пишется в аудит.</p>
+<button class="danger" onclick="act('host.reboot')">Перезагрузить хост</button>
+<pre id="actout">—</pre>
+
 <h2>История (последние {len(samples)} снимков)</h2>
 <div class="cards">
  <div class="card">CPU{sparkline(cpu_hist)}</div>
@@ -190,7 +209,7 @@ def host_page(host: str, snap: dict, samples: list[dict], has_key: bool, key_inf
 <p>{ssh_block}</p>
 
 <h2>Службы</h2>
-<table><thead><tr><th>служба</th><th>активна</th><th>состояние</th><th>перезапусков</th></tr></thead>
+<table><thead><tr><th>служба</th><th>активна</th><th>состояние</th><th>перезапусков</th><th>действия</th></tr></thead>
 <tbody>{svc_rows}</tbody></table>
 
 <h2>Сайты</h2>
@@ -203,6 +222,29 @@ def host_page(host: str, snap: dict, samples: list[dict], has_key: bool, key_inf
 <h2>Доступы</h2>
 <table><thead><tr><th>пользователь</th><th>терминал</th><th>откуда</th><th>с</th></tr></thead>
 <tbody>{sess_rows}</tbody></table>
+
+<script>
+const HOST = '{esc(host)}';
+async function act(action, unit) {{
+  const label = action + (unit ? ' ' + unit : '');
+  const typed = prompt('Подтвердите: введите имя хоста\\n\\n' + label + ' на ' + HOST);
+  if (typed !== HOST) {{ return; }}
+  const out = document.getElementById('actout');
+  out.textContent = 'выполняется…';
+  try {{
+    const res = await fetch('/api/actions/' + encodeURIComponent(HOST) + '/run', {{
+      method: 'POST', headers: {{'Content-Type': 'application/json'}},
+      body: JSON.stringify({{action: action, unit: unit || null, confirm: HOST}})
+    }});
+    const data = await res.json();
+    out.textContent = (data.ok ? 'готово: ' : 'отказ: ')
+      + (data.note || data.error || data.state || '')
+      + '\\n\\n' + JSON.stringify(data, null, 1);
+  }} catch (e) {{
+    out.textContent = 'ошибка запроса: ' + e;
+  }}
+}}
+</script>
 """
     return page(f"{host} · dsh-monitor", body, refresh=30)
 
@@ -247,7 +289,7 @@ document.getElementById('cmd').addEventListener('keydown', (e) => {{
     return page(f"SSH {host}", body)
 
 
-def keys_page(registry: dict) -> str:
+def keys_page(registry: dict, sudoers: str = "") -> str:
     rows = "".join(
         f"<tr><td>{esc(name)}</td><td>{esc(info.get('user'))}</td><td>{esc(info.get('address'))}</td>"
         f"<td>{esc(info.get('port'))}</td><td class='muted'>{esc(info.get('added_at'))}</td>"
@@ -272,6 +314,12 @@ def keys_page(registry: dict) -> str:
 <button onclick="add()">Сохранить ключ</button>
 <h2>Журнал</h2>
 <pre id="audit">—</pre>
+
+<h2>Права на целевом хосте (sudoers)</h2>
+<p><small class="muted">Чтобы кнопки restart/reboot работали, положите это в
+<code>/etc/sudoers.d/dsh-monitor</code> на сервере (права 0440). Ключ не должен быть root —
+достаточно обычного пользователя с этими NOPASSWD-правилами.</small></p>
+<pre>{esc(sudoers) or '—'}</pre>
 <script>
 async function add() {{
   const payload = {{
