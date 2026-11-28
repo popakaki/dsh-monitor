@@ -44,7 +44,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 SPOOL_LIMIT = 500
 WEB_WORKERS = 8
 WEB_BUDGET_S = 25.0
@@ -222,9 +222,19 @@ def check_one(target: dict, timeout: float = 8.0, ca_file: str | None = None) ->
                 entry["error"] = (f"status {resp.status} != {expect_status}"
                                   if not expect_text else "ожидаемый текст не найден")
     except urllib.error.HTTPError as exc:
+        # 4xx/5xx приходит исключением: ожидаемый код (например 401 за basic-auth)
+        # — это нормальное состояние сайта, а не сбой проверки.
         entry["status"] = exc.code
         entry["ms"] = int((time.monotonic() - started) * 1000)
-        entry["error"] = f"HTTP {exc.code}"
+        body = ""
+        try:
+            body = exc.read(65536).decode("utf-8", "replace")
+        except (OSError, ValueError):
+            pass
+        entry["ok"] = exc.code == expect_status and (not expect_text or expect_text in body)
+        if not entry["ok"]:
+            entry["error"] = (f"HTTP {exc.code}"
+                              if not expect_text else "ожидаемый текст не найден")
     except (urllib.error.URLError, OSError, ValueError) as exc:
         entry["ms"] = int((time.monotonic() - started) * 1000)
         entry["error"] = str(getattr(exc, "reason", exc))[:200]

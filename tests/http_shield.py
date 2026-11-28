@@ -131,6 +131,14 @@ def main() -> int:
 
         status, body, _ = call(base + "/api/hosts/shield-host/history?hours=24", headers=auth)
         checks.append(("history returns sample", status == 200 and '"samples": [{' in body.replace(" ", " ") or "samples" in body, body[:40]))
+
+        # агент: ожидаемый 4xx (например 401 за basic-auth) не должен считаться сбоем
+        sys.path.insert(0, str(ROOT / "agent"))
+        import agent  # noqa: E402
+        hit = agent.check_one({"url": base + "/no-such-page", "expect_status": 401}, timeout=5)
+        checks.append(("expected 401 counts as ok", bool(hit.get("ok")), str(hit)[:80]))
+        miss = agent.check_one({"url": base + "/no-such-page", "expect_status": 200}, timeout=5)
+        checks.append(("unexpected 401 is a failure", not miss.get("ok"), str(miss)[:80]))
     finally:
         proc.terminate()
         try:
