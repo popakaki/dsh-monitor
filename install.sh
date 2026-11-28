@@ -42,7 +42,9 @@ if [ -n "$REPO" ]; then
     else
         say "клонирую $REPO → $PREFIX"
         mkdir -p "$(dirname "$PREFIX")"
-        "$GIT" clone --depth 1 "$REPO" "$PREFIX"
+        # без --depth: самообновление переключается на теги, а неполная история
+        # делает checkout произвольного тега невозможным
+        "$GIT" clone "$REPO" "$PREFIX"
     fi
     SRC="$PREFIX"
 else
@@ -105,3 +107,22 @@ fi
 
 say ""
 say "код: $PREFIX · конфиги: $CONF · данные: $STATE · пользователь: $RUN_USER"
+
+# --- самообновление из git (только для git-чекаута) ---
+if [ -d "$PREFIX/.git" ]; then
+    [ -f "$CONF/updater.json" ] || cp "$PREFIX/deploy/updater.example.json" "$CONF/updater.json"
+    chmod 0644 "$CONF/updater.json"
+    install -m 644 "$PREFIX/deploy/dsh-monitor-updater.service" /etc/systemd/system/
+    install -m 644 "$PREFIX/deploy/dsh-monitor-updater.timer" /etc/systemd/system/
+    systemctl daemon-reload
+    systemctl enable --now dsh-monitor-updater.timer >/dev/null 2>&1 || true
+    say ""
+    say "самообновление включено: таймер dsh-monitor-updater (каждые 6 ч, только теги)"
+    say "  systemctl list-timers dsh-monitor-updater.timer"
+    say "  python3 $PREFIX/updater.py --check          # есть ли новый релиз"
+    say "  python3 $PREFIX/updater.py --apply          # обновить вручную"
+    say "  journalctl -u dsh-monitor-updater -n 20     # журнал"
+    say "выключить: systemctl disable --now dsh-monitor-updater.timer"
+else
+    say "самообновление не настроено: $PREFIX не git-чекаут (ставьте с git-url)"
+fi

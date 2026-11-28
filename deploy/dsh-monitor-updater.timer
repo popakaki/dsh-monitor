@@ -1,0 +1,15 @@
+[Unit]
+Description=Периодическая проверка релизов dsh-monitor (каждые 6 часов)
+Documentation=file:/opt/dsh-monitor/README.md
+
+[Timer]
+# не в момент загрузки сети, а когда система успокоилась
+OnBootSec=10min
+OnUnitActiveSec=6h
+# разброс: сотня хостов не должна обновляться одновременно
+RandomizedDelaySec=20min
+Persistent=true
+Unit=dsh-monitor-updater.service
+
+[Install]
+WantedBy=timers.target

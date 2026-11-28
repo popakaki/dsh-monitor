@@ -1,0 +1,21 @@
+[Unit]
+Description=dsh-monitor updater — самообновление кода из git по тегам-релизам
+Documentation=file:/opt/dsh-monitor/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/dsh-monitor/updater.py --apply --config /etc/dsh-monitor/updater.json
+# Нужен root: systemctl restart юнитов и смена ревизии в /opt. Сетевой демон
+# (коллектор с SSH-ключами) таких прав не имеет — это и есть причина разделения.
+User=root
+StateDirectory=dsh-monitor
+StateDirectoryMode=0750
+NoNewPrivileges=yes
+ProtectHome=read-only
+PrivateTmp=yes
+# updater меняет код в /opt и пишет журнал в state
+ProtectSystem=full
+ReadWritePaths=/opt/dsh-monitor /var/lib/dsh-monitor
+TimeoutStartSec=15min

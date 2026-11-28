@@ -35,6 +35,9 @@ jobs:
       - name: Защита коллектора (токен, CSRF, лимит, обход путей, /metrics)
         run: python tests/http_shield.py
 
+      - name: Самообновление (локальный bare-remote, теги, отказы, откат)
+        run: python tests/updater_test.py
+
       - name: Сквозной прогон — агент на настоящем /proc отправляет снимок
         run: |
           set -eu

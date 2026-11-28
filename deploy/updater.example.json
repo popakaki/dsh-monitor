@@ -1,0 +1,8 @@
+{
+  "channel": "tags",
+  "branch": "main",
+  "interval_hours": 6,
+  "require_signed_tags": false,
+  "units": ["dsh-monitor-collector", "dsh-monitor-agent"],
+  "python": "/usr/bin/python3"
+}

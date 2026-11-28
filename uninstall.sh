@@ -22,6 +22,12 @@ for unit in dsh-monitor-collector dsh-monitor-agent; do
         printf 'снят %s\n' "$unit"
     fi
 done
+
+if systemctl list-unit-files dsh-monitor-updater.timer >/dev/null 2>&1; then
+    systemctl disable --now dsh-monitor-updater.timer 2>/dev/null || true
+    rm -f /etc/systemd/system/dsh-monitor-updater.timer /etc/systemd/system/dsh-monitor-updater.service
+    printf 'снято самообновление (dsh-monitor-updater)\n'
+fi
 systemctl daemon-reload
 
 if [ "$PURGE" = "1" ]; then

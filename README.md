@@ -80,6 +80,46 @@ sudo sh /opt/dsh-monitor/uninstall.sh
 sudo sh /opt/dsh-monitor/uninstall.sh --purge
 ```
 
+### Автоматическое обновление из git
+
+Ставится на каждом хосте вместе с сервисом (только для установки с `git-url`):
+systemd-таймер `dsh-monitor-updater.timer` раз в 6 часов запускает
+`updater.py --apply` **от root** — сетевой демон (коллектор с SSH-ключами) прав
+на `systemctl restart` не имеет.
+
+Обновление идёт **только на теги-релизы** (`v1.3.0`), не на каждый коммит в `main`.
+Перед переключением — гейты, любой из которых отменяет обновление:
+
+| Гейт | Зачем |
+|---|---|
+| рабочее дерево чистое | ваши локальные правки не будут перезаписаны |
+| тег новее по semver | откат на старую версию не случится сам |
+| `git verify-tag` (опция `require_signed_tags`) | подмена тега в origin не пройдёт |
+| `py_compile` + `tests/smoke.py` в отдельном `git worktree` | сломанный релиз не доедет до сервисов |
+| юнит `active` через 20 с после restart | если не поднялся — **автоматический откат** на предыдущую ревизию |
+
+Журнал: `/var/lib/dsh-monitor/update.log` (JSON-строки: `available`, `updated`, `skip`, `failed`, `rolled_back`).
+
+```sh
+python3 /opt/dsh-monitor/updater.py --check      # exit 10 = есть новый релиз
+python3 /opt/dsh-monitor/updater.py --apply      # обновить и перезапустить сервисы
+python3 /opt/dsh-monitor/updater.py --status     # текущий тег и коммит
+systemctl list-timers dsh-monitor-updater.timer
+journalctl -u dsh-monitor-updater -n 20
+```
+
+Выключить или сменить политику:
+
+```sh
+systemctl disable --now dsh-monitor-updater.timer     # выключить совсем
+# /etc/dsh-monitor/updater.json
+#   "channel": "branch", "branch": "main"   — обновляться до последнего коммита
+#   "require_signed_tags": true             — только подписанные теги
+#   "units": ["dsh-monitor-collector"]      — что перезапускать
+```
+
+Ручное обновление (`update.sh`) остаётся: оно тянет ветку, а updater — теги.
+
 ### Метрики для Prometheus
 
 `GET /metrics` с токеном отдаёт exposition: `dsh_monitor_age_seconds`,

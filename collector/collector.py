@@ -39,7 +39,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 import pages
 import ssh as sshmod
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 SAFE_HOST = re.compile(r"[^A-Za-z0-9._-]+")
 COOKIE_NAME = "dsh_mon_token"
 LOOPBACK_BINDS = {"127.0.0.1", "::1", "localhost"}
