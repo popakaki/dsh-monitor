@@ -44,7 +44,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.7.3"
+VERSION = "1.7.4"
 SPOOL_LIMIT = 500
 WEB_WORKERS = 8
 WEB_BUDGET_S = 25.0
@@ -588,9 +588,19 @@ def spool_flush(config: dict) -> int:
     return sent
 
 
-def load_config(path: str) -> dict:
-    with open(path, "r", encoding="utf-8") as fh:
-        return validate_config(json.load(fh))
+def load_config(path: str, require_url: bool = True) -> dict:
+    """Читает конфиг. Для --disk-probe url не нужен: режим не ходит в сеть.
+
+    utf-8-sig: конфиг могли сохранить в Windows-редакторе с BOM.
+    """
+    with open(path, "r", encoding="utf-8-sig") as fh:
+        config = json.load(fh)
+    if require_url:
+        return validate_config(config)
+    config.setdefault("interval", 60)
+    config.setdefault("timeout", 10)
+    config.setdefault("gzip", True)
+    return config
 
 
 def write_analysis_file(config: dict, path: Path) -> dict:
@@ -617,12 +627,13 @@ def main() -> int:
     if args.disk_probe:
         if args.simulate:
             config = {"disk_analysis": {"enabled": True, "paths": ["/"], "use_sudo": False}}
-            cache = Path(os.environ.get("DSH_ANALYSIS_CACHE", "/tmp/disk-analysis.json"))
         else:
-            config = load_config(args.config)
-            cache = Path(config.get("analysis_cache")
-                         or (Path(config.get("spool", "/var/lib/dsh-monitor/queue.jsonl")).parent
-                             / "disk-analysis.json"))
+            config = load_config(args.config, require_url=False)
+        # DSH_ANALYSIS_CACHE перебивает всё: так CI и root-таймер указывают файл явно
+        override = os.environ.get("DSH_ANALYSIS_CACHE")
+        cache = Path(override or config.get("analysis_cache")
+                     or (Path(config.get("spool", "/var/lib/dsh-monitor/queue.jsonl")).parent
+                         / "disk-analysis.json"))
         analysis = write_analysis_file(config, cache)
         print(json.dumps({"written": str(cache), "at": analysis["at"],
                           "paths": len(analysis["paths"]),
