@@ -1,6 +1,6 @@
 {
   "url": "https://mon.example.com/ingest",
-  "token": "ЗАМЕНИТЕ_НА_ДЛИННЫЙ_СЛУЧАЙНЫЙ_ТОКЕН",
+  "token": "ЗАМЕНИТЕ_НА_СЛУЧАЙНЫЕ_32_БАЙТА",
   "interval": 60,
   "timeout": 10,
   "gzip": true,
@@ -15,5 +15,7 @@
   "web": [
     { "url": "https://example.com", "expect_status": 200, "expect_text": "Добро пожаловать" },
     { "url": "https://api.example.com/healthz", "expect_status": 200, "expect_text": "\"ok\"" }
-  ]
+  ],
+  "web_timeout": 8,
+  "ca_file": null
 }

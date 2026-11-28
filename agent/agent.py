@@ -1,23 +1,32 @@
 #!/usr/bin/env python3
 """dsh-monitor-agent — сбор состояния Linux-хоста и отправка на коллектор.
 
-Только стандартная библиотека: на целевом сервере нечего устанавливать через pip.
-Собирает: нагрузку, CPU/RAM/диск/сеть, состояние служб systemd, проверки сайтов
-(код ответа, задержка, срок TLS), активные сессии и неудачные SSH-входы, аптайм.
+Только стандартная библиотека: на целевом сервере нечего ставить через pip.
 
-Отправка: POST JSON на коллектор с Bearer-токеном. Если коллектор недоступен —
-снимок складывается в локальную очередь (JSONL) и уходит позже, поэтому падение
-сети на хосте не теряет данные.
+Инженерные решения, которые важны на парке в сотни хостов:
+  * у хоста есть стабильный `host_id` из /etc/machine-id — hostname меняется при
+    переезде и не может служить ключом;
+  * веб-проверки идут параллельно с жёстким общим бюджетом, иначе один зависший
+    сайт съедает весь цикл и метрики начинают отставать;
+  * тяжёлый journalctl за сессиями кешируется на TTL, а не запускается каждые 60 с;
+  * интервал с джиттером ±15% — после падения коллектора парк не бьёт по нему
+    синхронной волной;
+  * очередь при недоступности коллектора пишется атомарно (tmp + rename), иначе
+    обрыв питания оставляет половину строки и портит весь файл;
+  * открытый http:// допустим только для localhost — иначе токен и метрики уходят
+    в сеть незашифрованными, и агент падает на старте с понятной ошибкой.
 
 Запуск:   python3 agent.py --config /etc/dsh-monitor/agent.json
-Проверка: python3 agent.py --config ... --once --dry-run   (собрать и показать)
-Симуляция: python3 agent.py --simulate                      (payload без /proc)
+Проверка: python3 agent.py --config ... --once --dry-run
+Тест:     python3 agent.py --simulate --dry-run
 """
 
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import gzip
+import hashlib
 import json
 import os
 import platform
@@ -35,8 +44,12 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 SPOOL_LIMIT = 500
+WEB_WORKERS = 8
+WEB_BUDGET_S = 25.0
+ACCESS_TTL_S = 60.0
+LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 
 
 # --------------------------------------------------------------------------- util
@@ -60,11 +73,24 @@ def run(cmd: list[str], timeout: float = 10.0) -> str:
         return ""
 
 
+def stable_host_id(hostname: str) -> str:
+    """machine-id переживает смену hostname; иначе — детерминированный хеш."""
+    machine = read("/etc/machine-id").strip() or read("/var/lib/dbus/machine-id").strip()
+    if machine:
+        return machine
+    return "h-" + hashlib.sha256(hostname.encode()).hexdigest()[:24]
+
+
+def boot_id() -> str:
+    return read("/proc/sys/kernel/random/boot_id").strip()
+
+
 # ------------------------------------------------------------------- host metrics
-def cpu_times() -> tuple[int, int]:
-    """(busy, total) в тиках из /proc/stat; busy = total - idle - iowait."""
-    line = read("/proc/stat").splitlines()[0] if read("/proc/stat") else ""
-    parts = [int(x) for x in line.split()[1:] if x.isdigit()]
+def cpu_times(stat_text: str | None = None) -> tuple[int, int]:
+    """(busy, total) в тиках; busy = total - idle - iowait."""
+    text = stat_text if stat_text is not None else read("/proc/stat")
+    first = text.splitlines()[0] if text else ""
+    parts = [int(x) for x in first.split()[1:] if x.isdigit()]
     if len(parts) < 4:
         return 0, 0
     idle = parts[3] + (parts[4] if len(parts) > 4 else 0)
@@ -72,9 +98,10 @@ def cpu_times() -> tuple[int, int]:
     return total - idle, total
 
 
-def net_totals() -> tuple[int, int]:
+def net_totals(text: str | None = None) -> tuple[int, int]:
     rx = tx = 0
-    for line in read("/proc/net/dev").splitlines()[2:]:
+    source = text if text is not None else read("/proc/net/dev")
+    for line in source.splitlines()[2:]:
         if ":" not in line:
             continue
         iface, data = line.split(":", 1)
@@ -108,9 +135,8 @@ def mem_info() -> dict:
 
 
 def disks(mounts: list[str] | None = None) -> list[dict]:
-    targets = mounts or ["/"]
     out = []
-    for mnt in targets:
+    for mnt in mounts or ["/"]:
         try:
             usage = shutil.disk_usage(mnt)
         except OSError:
@@ -137,19 +163,17 @@ def loadavg() -> dict:
 def services(watched: list[str] | None, include_failed: bool = True) -> dict:
     """Состояние служб: явный список из конфига + все упавшие."""
     result: list[dict] = []
-    if watched:
-        for name in watched:
-            raw = run(["systemctl", "show", name, "-p", "ActiveState", "-p", "SubState",
-                       "-p", "NRestarts", "-p", "ActiveEnterTimestampMonotonic"], timeout=5)
-            fields = dict(
-                line.split("=", 1) for line in raw.splitlines() if "=" in line
-            )
-            result.append({
-                "name": name,
-                "active": fields.get("ActiveState", "unknown"),
-                "sub": fields.get("SubState", ""),
-                "restarts": int(fields.get("NRestarts", "0") or 0),
-            })
+    for name in watched or []:
+        raw = run(["systemctl", "show", name, "-p", "ActiveState", "-p", "SubState",
+                   "-p", "NRestarts"], timeout=5)
+        fields = {line.split("=", 1)[0]: line.split("=", 1)[1]
+                  for line in raw.splitlines() if "=" in line}
+        result.append({
+            "name": name,
+            "active": fields.get("ActiveState", "unknown"),
+            "sub": fields.get("SubState", ""),
+            "restarts": int(fields.get("NRestarts", "0") or 0),
+        })
     if include_failed:
         raw = run(["systemctl", "list-units", "--state=failed", "--type=service",
                    "--no-legend", "--plain", "--no-pager"], timeout=8)
@@ -165,67 +189,79 @@ def services(watched: list[str] | None, include_failed: bool = True) -> dict:
     }
 
 
-def tls_days(host: str, port: int = 443, timeout: float = 6.0) -> int | None:
-    ctx = ssl.create_default_context()
+def tls_days(host: str, port: int = 443, timeout: float = 6.0, ca_file: str | None = None) -> int | None:
+    ctx = ssl.create_default_context(cafile=ca_file) if ca_file else ssl.create_default_context()
     try:
         with socket.create_connection((host, port), timeout=timeout) as sock:
             with ctx.wrap_socket(sock, server_hostname=host) as tls:
                 cert = tls.getpeercert()
                 if not cert or "notAfter" not in cert:
                     return None
-                expires = ssl.cert_time_to_seconds(cert["notAfter"])
-                return int((expires - time.time()) // 86400)
+                return int((ssl.cert_time_to_seconds(cert["notAfter"]) - time.time()) // 86400)
     except (OSError, ssl.SSLError, ValueError):
         return None
 
 
-def web_checks(targets: list[dict], timeout: float = 8.0) -> list[dict]:
-    """HTTP(S)-проверки: код, задержка, ожидаемый код/подстрока, срок сертификата."""
-    out = []
-    for target in targets:
-        url = str(target.get("url", "")).strip()
-        if not url:
-            continue
-        expect_status = int(target.get("expect_status", 200))
-        expect_text = target.get("expect_text", "")
-        started = time.monotonic()
-        entry = {"url": url, "ok": False, "status": None, "ms": None, "error": "",
-                 "tls_days": None}
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": f"dsh-monitor/{VERSION}"})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                body = resp.read(65536).decode("utf-8", "replace")
-                entry["status"] = resp.status
-                entry["ms"] = int((time.monotonic() - started) * 1000)
-                entry["ok"] = resp.status == expect_status and (not expect_text or expect_text in body)
-                if not entry["ok"] and not expect_text:
-                    entry["error"] = f"status {resp.status} != {expect_status}"
-                elif not entry["ok"]:
-                    entry["error"] = "ожидаемый текст не найден"
-        except urllib.error.HTTPError as exc:
-            entry["status"] = exc.code
+def check_one(target: dict, timeout: float = 8.0, ca_file: str | None = None) -> dict:
+    url = str(target.get("url", "")).strip()
+    expect_status = int(target.get("expect_status", 200))
+    expect_text = str(target.get("expect_text", ""))
+    started = time.monotonic()
+    entry = {"url": url, "ok": False, "status": None, "ms": None, "error": "", "tls_days": None}
+    try:
+        ctx = ssl.create_default_context(cafile=ca_file) if (ca_file and url.startswith("https")) else None
+        req = urllib.request.Request(url, headers={"User-Agent": f"dsh-monitor/{VERSION}"})
+        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx)) if ctx else None
+        fetch = opener.open if opener else urllib.request.urlopen
+        with fetch(req, timeout=timeout) as resp:
+            body = resp.read(65536).decode("utf-8", "replace")
+            entry["status"] = resp.status
             entry["ms"] = int((time.monotonic() - started) * 1000)
-            entry["error"] = f"HTTP {exc.code}"
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            entry["ms"] = int((time.monotonic() - started) * 1000)
-            entry["error"] = str(getattr(exc, "reason", exc))[:200]
-        if url.startswith("https://"):
-            host = urllib.parse.urlsplit(url).hostname or ""
-            if host:
-                entry["tls_days"] = tls_days(host, timeout=timeout)
-        out.append(entry)
-    return out
+            entry["ok"] = resp.status == expect_status and (not expect_text or expect_text in body)
+            if not entry["ok"]:
+                entry["error"] = (f"status {resp.status} != {expect_status}"
+                                  if not expect_text else "ожидаемый текст не найден")
+    except urllib.error.HTTPError as exc:
+        entry["status"] = exc.code
+        entry["ms"] = int((time.monotonic() - started) * 1000)
+        entry["error"] = f"HTTP {exc.code}"
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        entry["ms"] = int((time.monotonic() - started) * 1000)
+        entry["error"] = str(getattr(exc, "reason", exc))[:200]
+    if url.startswith("https://"):
+        host = urllib.parse.urlsplit(url).hostname or ""
+        if host:
+            entry["tls_days"] = tls_days(host, timeout=timeout, ca_file=ca_file)
+    return entry
+
+
+def web_checks(targets: list[dict], timeout: float = 8.0, ca_file: str | None = None,
+               budget: float = WEB_BUDGET_S) -> list[dict]:
+    """Параллельно, с общим бюджетом: зависший сайт не должен тормозить цикл."""
+    if not targets:
+        return []
+    deadline = time.monotonic() + budget
+    results: dict[int, dict] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(WEB_WORKERS, len(targets))) as pool:
+        futures = {pool.submit(check_one, t, timeout, ca_file): i for i, t in enumerate(targets)}
+        for future, index in futures.items():
+            try:
+                results[index] = future.result(timeout=max(0.1, deadline - time.monotonic()))
+            except (concurrent.futures.TimeoutError, Exception) as exc:  # noqa: BLE001
+                results[index] = {"url": str(targets[index].get("url", "")), "ok": False,
+                                  "status": None, "ms": None,
+                                  "error": f"бюджет проверок исчерпан ({type(exc).__name__})",
+                                  "tls_days": None}
+    return [results[i] for i in range(len(targets))]
 
 
 def sessions() -> dict:
-    """Активные сессии (who -u) и неудачные SSH-входы за окно."""
     active = []
     for line in run(["who", "-u"], timeout=5).splitlines():
         cols = line.split()
         if len(cols) >= 6:
             active.append({"user": cols[0], "tty": cols[1], "since": f"{cols[2]} {cols[3]}",
                            "from": cols[5], "pid": cols[6] if len(cols) > 6 else ""})
-    failed = 0
     pattern = re.compile(r"Failed password|Invalid user|authentication failure", re.I)
     journal = run(["journalctl", "-u", "ssh", "-u", "sshd", "--since", "-24 hours",
                    "-o", "cat", "--no-pager"], timeout=15)
@@ -233,8 +269,7 @@ def sessions() -> dict:
     if not source.strip():
         for path in ("/var/log/auth.log", "/var/log/secure"):
             source += read(path)[-2_000_000:]
-    failed = len(pattern.findall(source))
-    return {"active": active, "active_count": len(active), "failed_24h": failed}
+    return {"active": active, "active_count": len(active), "failed_24h": len(pattern.findall(source))}
 
 
 def host_info() -> dict:
@@ -243,101 +278,141 @@ def host_info() -> dict:
         key, _, value = line.partition("=")
         if key and value:
             os_release[key] = value.strip().strip('"')
+    hostname = socket.gethostname()
+    uptime_s = int(float((read("/proc/uptime", "0").split() or ["0"])[0] or 0))
     return {
-        "hostname": socket.gethostname(),
+        "id": stable_host_id(hostname),
+        "hostname": hostname,
         "kernel": platform.release(),
         "os": os_release.get("PRETTY_NAME", platform.platform()),
         "arch": platform.machine(),
-        "uptime_s": int(float(read("/proc/uptime", "0").split()[0] or 0)),
-        "boot": datetime.fromtimestamp(
-            time.time() - float(read("/proc/uptime", "0").split()[0] or 0), timezone.utc
-        ).replace(microsecond=0).isoformat(),
+        "uptime_s": uptime_s,
+        "boot": datetime.fromtimestamp(time.time() - uptime_s, timezone.utc)
+                        .replace(microsecond=0).isoformat(),
+        "boot_id": boot_id(),
         "agent_version": VERSION,
     }
 
 
 # ------------------------------------------------------------------------ collect
 class Collector:
-    """Считает дельты между опросами, чтобы CPU и сеть были осмысленными."""
-
     def __init__(self, config: dict):
         self.config = config
         self.prev_cpu = cpu_times()
         self.prev_net = net_totals()
         self.prev_at = time.monotonic()
+        self._access: tuple[float, dict] | None = None
+
+    def access(self) -> dict:
+        if not self.config.get("collect_access", True):
+            return {}
+        # journalctl на большом логе стоит секунды — держим результат TTL
+        if self._access and time.monotonic() - self._access[0] < ACCESS_TTL_S:
+            return self._access[1]
+        value = sessions()
+        self._access = (time.monotonic(), value)
+        return value
 
     def snapshot(self) -> dict:
         cfg = self.config
-        busy, total = cpu_times()
-        rx, tx = net_totals()
+        stat_text = read("/proc/stat")
+        net_text = read("/proc/net/dev")
+        busy, total = cpu_times(stat_text)
+        rx, tx = net_totals(net_text)
         now = time.monotonic()
         elapsed = max(0.001, now - self.prev_at)
 
-        busy_delta = busy - self.prev_cpu[0]
-        total_delta = total - self.prev_cpu[1]
+        busy_delta = max(0, busy - self.prev_cpu[0])
+        total_delta = max(0, total - self.prev_cpu[1])
         rx_delta = max(0, rx - self.prev_net[0])
         tx_delta = max(0, tx - self.prev_net[1])
         self.prev_cpu, self.prev_net, self.prev_at = (busy, total), (rx, tx), now
 
-        services_cfg = cfg.get("services", {})
+        services_cfg = cfg.get("services") or {}
+        host = host_info()
         return {
             "schema": 1,
+            "host_id": host["id"],
             "sent_at": now_iso(),
-            "host": host_info(),
+            "host": host,
             "cpu": {
-                "used_pct": round(busy_delta / total_delta * 100, 1) if total_delta else 0.0,
+                "used_pct": round(busy_delta / total_delta * 100, 1) if total_delta else None,
                 "cores": os.cpu_count() or 0,
             },
             "load": loadavg(),
             "memory": mem_info(),
             "disks": disks(cfg.get("disks")),
-            "network": {
-                "rx_bytes": rx,
-                "tx_bytes": tx,
-                "rx_bps": int(rx_delta / elapsed),
-                "tx_bps": int(tx_delta / elapsed),
-            },
+            "network": {"rx_bytes": rx, "tx_bytes": tx,
+                        "rx_bps": int(rx_delta / elapsed), "tx_bps": int(tx_delta / elapsed)},
             "services": services(services_cfg.get("watch"), services_cfg.get("include_failed", True)),
-            "web": web_checks(cfg.get("web", [])),
-            "access": sessions() if cfg.get("collect_access", True) else {},
+            "web": web_checks(cfg.get("web") or [], float(cfg.get("web_timeout", 8)),
+                              cfg.get("ca_file")),
+            "access": self.access(),
             "tags": cfg.get("tags", []),
         }
 
 
 def simulated_snapshot() -> dict:
     return {
-        "schema": 1,
-        "sent_at": now_iso(),
-        "host": {"hostname": "simulated-host", "kernel": "6.8.0-sim", "os": "Ubuntu 24.04 (sim)",
-                 "arch": "x86_64", "uptime_s": 86400, "boot": now_iso(), "agent_version": VERSION},
-        "cpu": {"used_pct": round(random.uniform(1, 90), 1), "cores": 4},
+        "schema": 1, "host_id": "sim-machine-id", "sent_at": now_iso(),
+        "host": {"id": "sim-machine-id", "hostname": "simulated-host", "kernel": "6.8.0-sim",
+                 "os": "Ubuntu 24.04 (sim)", "arch": "x86_64", "uptime_s": 86400,
+                 "boot": now_iso(), "boot_id": "sim-boot", "agent_version": VERSION},
+        "cpu": {"used_pct": 23.4, "cores": 4},
         "load": {"1m": 0.5, "5m": 0.4, "15m": 0.3, "procs": "1/100"},
         "memory": {"total_bytes": 8 << 30, "used_bytes": 3 << 30, "used_pct": 37.5, "swap_used_pct": 0.0},
         "disks": [{"mount": "/", "total_bytes": 50 << 30, "used_bytes": 20 << 30, "used_pct": 40.0}],
         "network": {"rx_bytes": 1234567, "tx_bytes": 765432, "rx_bps": 1200, "tx_bps": 800},
         "services": {"total": 2, "failed": 1, "items": [
             {"name": "nginx.service", "active": "active", "sub": "running", "restarts": 0},
-            {"name": "cron.service", "active": "failed", "sub": "failed", "restarts": 3},
-        ]},
+            {"name": "cron.service", "active": "failed", "sub": "failed", "restarts": 3}]},
         "web": [{"url": "https://example.com", "ok": True, "status": 200, "ms": 120,
                  "error": "", "tls_days": 60}],
-        "access": {"active": [{"user": "root", "tty": "pts/0", "since": "10:00", "from": "1.2.3.4", "pid": "42"}],
+        "access": {"active": [{"user": "root", "tty": "pts/0", "since": "10:00",
+                               "from": "1.2.3.4", "pid": "42"}],
                    "active_count": 1, "failed_24h": 7},
         "tags": ["simulated"],
     }
 
 
 # -------------------------------------------------------------------------- send
-def post(url: str, token: str, payload: dict, timeout: float, compress: bool) -> None:
+def is_loopback_url(url: str) -> bool:
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return host in LOOPBACK
+
+
+def validate_config(config: dict) -> dict:
+    url = str(config.get("url", "")).strip()
+    if not url:
+        raise SystemExit("config: поле url обязательно (адрес коллектора)")
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https"):
+        raise SystemExit(f"config: url должен быть http(s), получено {parts.scheme!r}")
+    if parts.scheme == "http" and not is_loopback_url(url):
+        raise SystemExit(
+            "config: по http:// вне localhost отправлять нельзя — токен и метрики уйдут "
+            "открытым текстом. Используйте https:// или туннель/VPN."
+        )
+    config["interval"] = max(10, int(config.get("interval", 60)))
+    config.setdefault("timeout", 10)
+    config.setdefault("gzip", True)
+    return config
+
+
+def post(config: dict, payload: dict, timeout: float) -> None:
     body = json.dumps(payload, separators=(",", ":")).encode()
     headers = {"Content-Type": "application/json", "User-Agent": f"dsh-monitor/{VERSION}"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    if compress:
+    if config.get("token"):
+        headers["Authorization"] = f"Bearer {config['token']}"
+    if config.get("gzip", True):
         body = gzip.compress(body)
         headers["Content-Encoding"] = "gzip"
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    ctx = None
+    if config["url"].startswith("https") and config.get("ca_file"):
+        ctx = ssl.create_default_context(cafile=config["ca_file"])
+    req = urllib.request.Request(config["url"], data=body, headers=headers, method="POST")
+    with (urllib.request.urlopen(req, timeout=timeout, context=ctx) if ctx
+          else urllib.request.urlopen(req, timeout=timeout)) as resp:
         if resp.status >= 300:
             raise OSError(f"collector answered {resp.status}")
 
@@ -349,31 +424,31 @@ def spool_path(config: dict) -> Path:
 def spool_append(config: dict, payload: dict) -> None:
     path = spool_path(config)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(payload, separators=(",", ":")) + "\n")
-    lines = path.read_text(encoding="utf-8").splitlines()
-    if len(lines) > SPOOL_LIMIT:
-        path.write_text("\n".join(lines[-SPOOL_LIMIT:]) + "\n", encoding="utf-8")
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    lines.append(json.dumps(payload, separators=(",", ":")))
+    lines = lines[-SPOOL_LIMIT:]
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.replace(tmp, path)  # атомарно: обрыв питания не оставит половину строки
 
 
 def spool_flush(config: dict) -> int:
-    """Отправить накопленное. Возвращает число успешно отправленных снимков."""
     path = spool_path(config)
     if not path.exists():
         return 0
-    sent = 0
-    remaining = []
+    sent, remaining = 0, []
     for line in path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
         try:
-            post(config["url"], config.get("token", ""), json.loads(line),
-                 float(config.get("timeout", 10)), bool(config.get("gzip", True)))
+            post(config, json.loads(line), float(config.get("timeout", 10)))
             sent += 1
-        except (OSError, ValueError, urllib.error.URLError):
+        except (OSError, ValueError):
             remaining.append(line)
     if remaining:
-        path.write_text("\n".join(remaining) + "\n", encoding="utf-8")
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text("\n".join(remaining) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
     else:
         path.unlink(missing_ok=True)
     return sent
@@ -381,13 +456,7 @@ def spool_flush(config: dict) -> int:
 
 def load_config(path: str) -> dict:
     with open(path, "r", encoding="utf-8") as fh:
-        config = json.load(fh)
-    if not config.get("url"):
-        raise SystemExit("config: поле url обязательно (адрес коллектора)")
-    config.setdefault("interval", 60)
-    config.setdefault("timeout", 10)
-    config.setdefault("gzip", True)
-    return config
+        return validate_config(json.load(fh))
 
 
 def main() -> int:
@@ -399,9 +468,11 @@ def main() -> int:
     ap.add_argument("--version", action="version", version=VERSION)
     args = ap.parse_args()
 
-    config = load_config(args.config) if not args.simulate else {
-        "url": "http://127.0.0.1:18080/ingest", "token": "", "interval": 60, "timeout": 5, "gzip": True,
-    }
+    if args.simulate:
+        config = {"url": "http://127.0.0.1:18080/ingest", "token": "", "interval": 60,
+                  "timeout": 5, "gzip": True}
+    else:
+        config = load_config(args.config)
     collector = Collector(config)
 
     def cycle() -> None:
@@ -410,19 +481,21 @@ def main() -> int:
             print(json.dumps(payload, indent=2, ensure_ascii=False))
             return
         try:
-            post(config["url"], config.get("token", ""), payload,
-                 float(config["timeout"]), bool(config["gzip"]))
+            post(config, payload, float(config["timeout"]))
             spool_flush(config)
         except (OSError, urllib.error.URLError) as exc:
-            print(f"collector unavailable ({exc}); спрятал снимок в очередь", file=sys.stderr)
+            print(f"collector unavailable ({exc}); снимок в очередь", file=sys.stderr)
             spool_append(config, payload)
 
     if args.once or args.dry_run:
         cycle()
         return 0
     while True:
+        started = time.monotonic()
         cycle()
-        time.sleep(float(config["interval"]))
+        # джиттер ±15%: парк не бьёт в коллектор синхронной волной после простоя
+        wait = float(config["interval"]) * random.uniform(0.85, 1.15) - (time.monotonic() - started)
+        time.sleep(max(1.0, wait))
 
 
 if __name__ == "__main__":

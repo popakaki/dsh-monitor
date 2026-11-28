@@ -100,7 +100,7 @@ def summary_page(hosts: list[dict], stale_seconds: float, refresh: int) -> str:
     body = f"""
 <h1>dsh-monitor · сводка</h1>
 <small>обновление каждые {refresh} с · {esc(datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%SZ'))}</small>
-<div class="nav"><a href="/keys">SSH-ключи</a></div>
+<div class="nav"><a href="/keys">SSH-ключи</a><a href="/metrics">Метрики (Prometheus)</a></div>
 <table><thead><tr><th>хост</th><th>CPU</th><th>RAM</th><th>диск</th><th>упало</th>
 <th>сайты</th><th>сессии</th><th>SSH-fail</th><th>данные</th></tr></thead>
 <tbody>{summary_rows(hosts, stale_seconds)}</tbody></table>"""
@@ -148,6 +148,12 @@ def host_page(host: str, snap: dict, samples: list[dict], has_key: bool, key_inf
     ) or "<tr><td colspan='4' class='muted'>нет активных сессий</td></tr>"
 
     tags = "".join(f"<span class='tag'>{esc(t)}</span>" for t in snap.get("tags") or [])
+    conflict = ""
+    if isinstance(snap.get("id_conflict"), dict):
+        conflict = (f"<p class='warn'>Внимание: hostname переиспользован — machine-id сменился "
+                    f"({esc(snap['id_conflict'].get('was'))} → {esc(snap['id_conflict'].get('now'))}). "
+                    f"История в этом каталоге смешана; переименуйте новую машину.</p>")
+    host_id = str(snap.get("host_id") or "")[:12]
     uptime_days = (host_meta.get("uptime_s") or 0) / 86400
     ssh_block = (
         f"<a href='/host/{esc(host)}/ssh'>Открыть SSH-консоль</a> "
@@ -160,8 +166,10 @@ def host_page(host: str, snap: dict, samples: list[dict], has_key: bool, key_inf
     body = f"""
 <h1>{esc(host)} {tags}</h1>
 <small>{esc(host_meta.get('os'))} · ядро {esc(host_meta.get('kernel'))} · {esc(host_meta.get('arch'))}
- · аптайм {uptime_days:.1f} дн · агент {esc(host_meta.get('agent_version'))}</small>
-<div class="nav"><a href="/">← сводка</a><a href="/keys">ключи</a></div>
+ · аптайм {uptime_days:.1f} дн · агент {esc(host_meta.get('agent_version'))}
+ · machine-id <code>{esc(host_id)}…</code></small>
+{conflict}
+<div class="nav"><a href="/">← сводка</a><a href="/keys">ключи</a><a href="/metrics">метрики</a></div>
 
 <div class="cards">
  <div class="card">CPU<b>{cpu.get('used_pct', 0)}%</b><small>{cpu.get('cores', 0)} ядер</small></div>

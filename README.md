@@ -73,6 +73,30 @@ sudo sh /opt/dsh-monitor/update.sh --check   # что нового, без из�
 sudo sh /opt/dsh-monitor/update.sh           # git pull + перезапуск сервисов
 ```
 
+Удаление (данные сохраняются, `--purge` удаляет и ключи с историей):
+
+```sh
+sudo sh /opt/dsh-monitor/uninstall.sh
+sudo sh /opt/dsh-monitor/uninstall.sh --purge
+```
+
+### Метрики для Prometheus
+
+`GET /metrics` с токеном отдаёт exposition: `dsh_monitor_age_seconds`,
+`dsh_monitor_up`, `dsh_monitor_cpu_pct`, `dsh_monitor_mem_pct`,
+`dsh_monitor_disk_pct{mount}`, `dsh_monitor_services_failed`,
+`dsh_monitor_web_ok{url}`, `dsh_monitor_web_ms{url}`, `dsh_monitor_tls_days{url}`,
+`dsh_monitor_ssh_failed_24h`.
+
+```yaml
+scrape_configs:
+  - job_name: dsh-monitor
+    authorization:
+      credentials: ТОКЕН
+    static_configs:
+      - targets: ["mon.internal:8443"]
+```
+
 Проверка агента без отправки:
 
 ```sh
@@ -151,16 +175,22 @@ WebSocket и xterm.js.
 
 ## Ограничения текущей версии
 
-* Нет алертов (порогов и уведомлений) — только данные и просмотр.
+* Нет алертов (порогов и уведомлений) — только данные, просмотр и метрики для Prometheus.
 * Нет авторизации по пользователям: один токен на коллектор.
-* Нет приёма системных метрик из `/proc/diskstats`, conntrack, SMART-состояния диска.
-* История хранится JSONL-файлами по дням; для больших парков нужен переход на
-  SQLite/Postgres и ротация.
+* Нет приёма `/proc/diskstats`, conntrack, SMART-состояния диска.
+* История — JSONL по дням с ротацией `keep_days`; для парков 500+ хостов нужен SQLite/Postgres.
 * SSH-консоль без tty и без стриминга вывода.
 
 ## Проверено
 
-Локальный прогон коллектора и агента (симуляция снимка): приём с Bearer → `401`
-без токена, `200` с токеном; `/api/hosts`, `/api/hosts/<h>/history`, HTML-страницы,
-сохранение ключа с `0600`, выполнение команды через `ssh` (ошибка соединения
-корректно возвращается в `stderr`, код 255) и запись в `audit.jsonl`.
+```
+tests/smoke.py        14/14   снимок, host_id, валидация конфига, ssh-команда
+tests/http_shield.py  16/16   401 без токена, cookie, /metrics, обход путей,
+                              чужой Origin → 403, text/plain → 415, schema≠1 → 400,
+                              429 после перебора, верный токен не блокируется,
+                              приём снимка и появление хоста в /api/hosts
+```
+
+CI (`.github/workflows/ci.yml`) на python 3.10 и 3.12 дополнительно поднимает
+коллектор и прогоняет агент на настоящем `/proc` — снимок должен дойти с
+`host_id` и успешной веб-проверкой.

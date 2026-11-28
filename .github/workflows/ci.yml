@@ -27,27 +27,37 @@ jobs:
         run: |
           sh -n install.sh
           sh -n update.sh
+          sh -n uninstall.sh
 
-      - name: Смоук-тест (снимок и ssh-команда)
+      - name: Смоук-тест (снимок, конфиг, ssh-команда)
         run: python tests/smoke.py
 
-      - name: Коллектор отвечает, агент умеет собирать снимок на Linux
+      - name: Защита коллектора (токен, CSRF, лимит, обход путей, /metrics)
+        run: python tests/http_shield.py
+
+      - name: Сквозной прогон — агент на настоящем /proc отправляет снимок
         run: |
           set -eu
-          python collector/collector.py --data /tmp/data --port 18080 --token ci-token --bind 127.0.0.1 &
+          python collector/collector.py --data /tmp/data --port 18080 --token ci-token-0123456789 --bind 127.0.0.1 &
           sleep 1
-          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/)
-          test "$code" = "401"
-          code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:18080/?token=ci-token")
-          test "$code" = "200"
-          python agent/agent.py --simulate --dry-run > /tmp/snap.json
           python - <<'PY'
-          import json
-          snap = json.load(open('/tmp/snap.json', encoding='utf-8'))
-          assert snap['schema'] == 1 and snap['host']['hostname'], snap
-          print('снимок валиден, ключей:', len(snap))
+          import json, urllib.request
+          cfg = {"url": "http://127.0.0.1:18080/ingest", "token": "ci-token-0123456789",
+                 "interval": 60, "timeout": 5, "gzip": True,
+                 "disks": ["/"], "services": {"watch": ["ssh"], "include_failed": True},
+                 "web": [{"url": "http://127.0.0.1:18080/healthz", "expect_text": '"ok"'}],
+                 "collect_access": False, "spool": "/tmp/queue.jsonl", "tags": ["ci"]}
+          open('/tmp/agent.json', 'w').write(json.dumps(cfg))
           PY
-          curl -s -o /dev/null -w '%{http_code}\n' -X POST --data-binary @/tmp/snap.json \
-            -H 'Content-Type: application/json' -H 'Authorization: Bearer ci-token' \
-            http://127.0.0.1:18080/ingest | grep -qx 200
-          python agent/agent.py --dry-run --config /dev/null 2>/dev/null || true
+          python agent/agent.py --config /tmp/agent.json --once
+          python - <<'PY'
+          import json, urllib.request
+          req = urllib.request.Request('http://127.0.0.1:18080/api/hosts',
+                                       headers={'Authorization': 'Bearer ci-token-0123456789'})
+          hosts = json.load(urllib.request.urlopen(req))['hosts']
+          assert hosts, 'агент не доставил снимок'
+          host = hosts[0]
+          print('хост:', host['host'], '| host_id:', host['host_id'], '| web_bad:', host['web_bad'])
+          assert host['host_id'], 'нет machine-id'
+          assert host['web_bad'] == 0, 'проверка сайта должна быть успешной'
+          PY

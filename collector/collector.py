@@ -7,31 +7,30 @@
     <data>/keys.json                   реестр: пользователь, адрес, порт
     <data>/audit.jsonl                 журнал SSH-команд
 
-Маршруты:
-    POST /ingest                        снимок от агента (Bearer-токен)
-    GET  /                              сводка по хостам
-    GET  /host/<host>                   детали хоста + история
-    GET  /host/<host>/ssh               консоль SSH (выполнение команд)
-    GET  /keys                          управление ключами + журнал
-    POST /api/keys                      добавить/заменить ключ
-    DELETE /api/keys/<host>             удалить ключ
-    POST /api/ssh/<host>/run            выполнить команду по ssh
-    GET  /api/audit?limit=N             журнал
-    GET  /api/hosts, /api/hosts/<host>, /api/hosts/<host>/history?hours=N
-    GET  /healthz
+Безопасность, которая здесь не «на будущее», а включена:
+  * сравнение токена постоянным временем (hmac.compare_digest) — нет утечки по таймингу;
+  * без токена коллектор не поднимется на не-loopback адресе (fail closed);
+  * state-changing запросы требуют Content-Type: application/json и совпадающий
+    Origin — это отсекает CSRF-формы с чужого сайта, где cookie уйдёт автоматически;
+  * ограничение попыток: 10 неудачных авторизаций с IP за минуту → 429;
+  * заголовки CSP/X-Frame-Options/nosniff/Referrer-Policy на каждой странице;
+  * cookie HttpOnly + SameSite=Strict (+ Secure за https);
+  * снимки принимаются только с известным полем host и валидной схемой.
 
-Доступ: Bearer-токен в заголовке (API/агент) либо cookie, которая ставится при
-открытии страницы с ?token=<токен>. Для продакшена держите коллектор за VPN или
-reverse-proxy с нормальной аутентификацией: токен — один общий секрет.
+Маршруты: /ingest, /, /host/<h>, /host/<h>/ssh, /keys, /metrics, /healthz,
+/api/hosts, /api/hosts/<h>, /api/hosts/<h>/history?hours=N, /api/keys,
+/api/ssh/<h>/run, /api/audit?limit=N
 """
 
 from __future__ import annotations
 
 import argparse
 import gzip
+import hmac
 import json
 import re
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -40,11 +39,18 @@ from urllib.parse import parse_qs, quote, urlsplit
 import pages
 import ssh as sshmod
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 SAFE_HOST = re.compile(r"[^A-Za-z0-9._-]+")
 COOKIE_NAME = "dsh_mon_token"
+LOOPBACK_BINDS = {"127.0.0.1", "::1", "localhost"}
+AUTH_WINDOW_S = 60
+AUTH_MAX_FAILS = 10
+DAY_FILE = re.compile(r"^\d{4}-\d{2}-\d{2}\.jsonl$")
 
 LATEST: dict[str, dict] = {}
+LATEST_AT: dict[str, float] = {}
+HOST_IDS: dict[str, str] = {}
+FAILS: dict[str, list[float]] = {}
 LOCK = threading.Lock()
 
 
@@ -53,28 +59,32 @@ def now_iso() -> str:
 
 
 def safe_host(name: str) -> str:
-    return SAFE_HOST.sub("_", str(name or "unknown"))
-
-
-def day_file(data_dir: Path, host: str, when: datetime | None = None) -> Path:
-    day = (when or datetime.now(timezone.utc)).strftime("%Y-%m-%d")
-    return data_dir / host / f"{day}.jsonl"
+    return SAFE_HOST.sub("_", str(name or "unknown"))[:120]
 
 
 def store(data_dir: Path, payload: dict) -> str:
     host = safe_host((payload.get("host") or {}).get("hostname"))
+    host_id = str(payload.get("host_id") or (payload.get("host") or {}).get("id") or "")
     payload.setdefault("received_at", now_iso())
-    path = day_file(data_dir, host)
+    path = data_dir / host / f"{datetime.now(timezone.utc):%Y-%m-%d}.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n")
+    line = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    with path.open("a", encoding="utf-8") as fh:  # o_append: одна запись = один write
+        fh.write(line + "\n")
     with LOCK:
+        previous = HOST_IDS.get(host)
+        if host_id and previous and previous != host_id:
+            payload["id_conflict"] = {"was": previous, "now": host_id}
+        if host_id:
+            HOST_IDS[host] = host_id
         LATEST[host] = payload
+        LATEST_AT[host] = time.monotonic()
     return host
 
 
 def known_hosts(data_dir: Path) -> list[str]:
-    return sorted(p.name for p in data_dir.iterdir() if p.is_dir()) if data_dir.is_dir() else []
+    return sorted(p.name for p in data_dir.iterdir()
+                  if p.is_dir() and p.name not in {"keys"}) if data_dir.is_dir() else []
 
 
 def load_latest(data_dir: Path, host: str) -> dict | None:
@@ -88,9 +98,12 @@ def load_latest(data_dir: Path, host: str) -> dict | None:
         for line in reversed(path.read_text(encoding="utf-8", errors="replace").splitlines()):
             if line.strip():
                 try:
-                    return json.loads(line)
+                    payload = json.loads(line)
                 except ValueError:
                     continue
+                with LOCK:
+                    LATEST.setdefault(host, payload)
+                return payload
     return None
 
 
@@ -127,23 +140,111 @@ def hosts_with_snapshots(data_dir: Path) -> list[dict]:
     return result
 
 
+def prune(data_dir: Path, keep_days: int) -> int:
+    """Ротация: удаляет дневные файлы старше keep_days. Возвращает число файлов."""
+    if keep_days <= 0:
+        return 0
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=keep_days)).date()
+    removed = 0
+    for folder in data_dir.iterdir():
+        if not folder.is_dir() or folder.name == "keys":
+            continue
+        for path in folder.iterdir():
+            if not DAY_FILE.match(path.name):
+                continue
+            try:
+                day = datetime.strptime(path.name[:10], "%Y-%m-%d").date()
+            except ValueError:
+                continue
+            if day < cutoff:
+                try:
+                    path.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+    # аудит тоже не должен расти вечно
+    audit_log = data_dir / "audit.jsonl"
+    if audit_log.exists() and audit_log.stat().st_size > 64 * 1024 * 1024:
+        lines = audit_log.read_text(encoding="utf-8", errors="replace").splitlines()[-200_000:]
+        audit_log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return removed
+
+
+def prometheus(hosts: list[dict], stale_seconds: float) -> str:
+    def label(value: str) -> str:
+        return value.replace("\\", "\\\\").replace('"', '\\"')
+
+    out = ["# HELP dsh_monitor_age_seconds Возраст последнего снимка",
+           "# TYPE dsh_monitor_age_seconds gauge",
+           "# HELP dsh_monitor_cpu_pct Загрузка CPU", "# TYPE dsh_monitor_cpu_pct gauge",
+           "# HELP dsh_monitor_mem_pct Занятая память", "# TYPE dsh_monitor_mem_pct gauge",
+           "# HELP dsh_monitor_disk_pct Занятость диска", "# TYPE dsh_monitor_disk_pct gauge",
+           "# HELP dsh_monitor_services_failed Упавшие службы", "# TYPE dsh_monitor_services_failed gauge",
+           "# HELP dsh_monitor_web_ok Успешность проверки сайта", "# TYPE dsh_monitor_web_ok gauge",
+           "# HELP dsh_monitor_ssh_failed_24h Неудачные SSH за 24 ч", "# TYPE dsh_monitor_ssh_failed_24h counter"]
+    for item in hosts:
+        host, snap = item["host"], item["snapshot"]
+        name = label(host)
+        stamp = snap.get("received_at") or snap.get("sent_at")
+        try:
+            when = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+            age = (datetime.now(timezone.utc) - when).total_seconds()
+        except ValueError:
+            age = 0.0
+        out.append(f'dsh_monitor_age_seconds{{host="{name}"}} {age:.0f}')
+        out.append(f'dsh_monitor_up{{host="{name}"}} {1 if age <= stale_seconds else 0}')
+        cpu = (snap.get("cpu") or {}).get("used_pct")
+        if cpu is not None:
+            out.append(f'dsh_monitor_cpu_pct{{host="{name}"}} {cpu}')
+        out.append(f'dsh_monitor_mem_pct{{host="{name}"}} {(snap.get("memory") or {}).get("used_pct", 0)}')
+        for disk in snap.get("disks") or []:
+            out.append(f'dsh_monitor_disk_pct{{host="{name}",mount="{label(str(disk.get("mount")))}"}} '
+                       f'{disk.get("used_pct", 0)}')
+        out.append(f'dsh_monitor_services_failed{{host="{name}"}} '
+                   f'{(snap.get("services") or {}).get("failed", 0)}')
+        out.append(f'dsh_monitor_ssh_failed_24h{{host="{name}"}} '
+                   f'{(snap.get("access") or {}).get("failed_24h", 0)}')
+        for web in snap.get("web") or []:
+            url = label(str(web.get("url")))
+            out.append(f'dsh_monitor_web_ok{{host="{name}",url="{url}"}} {1 if web.get("ok") else 0}')
+            if web.get("ms") is not None:
+                out.append(f'dsh_monitor_web_ms{{host="{name}",url="{url}"}} {web["ms"]}')
+            if web.get("tls_days") is not None:
+                out.append(f'dsh_monitor_tls_days{{host="{name}",url="{url}"}} {web["tls_days"]}')
+    return "\n".join(out) + "\n"
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = f"dsh-monitor/{VERSION}"
     data_dir: Path
     token: str
     stale_seconds: float
     refresh_seconds: float
+    keep_days: int
 
     def log_message(self, fmt: str, *args) -> None:
         pass
 
     # ------------------------------------------------------------------ helpers
+    def _client_ip(self) -> str:
+        return self.client_address[0] if self.client_address else "?"
+
+    def _limited(self) -> bool:
+        now = time.monotonic()
+        with LOCK:
+            history = [t for t in FAILS.get(self._client_ip(), []) if now - t < AUTH_WINDOW_S]
+            FAILS[self._client_ip()] = history
+            return len(history) >= AUTH_MAX_FAILS
+
+    def _note_failure(self) -> None:
+        with LOCK:
+            FAILS.setdefault(self._client_ip(), []).append(time.monotonic())
+
     def _token_from_request(self) -> str:
         header = self.headers.get("Authorization", "")
         if header.startswith("Bearer "):
             return header[7:].strip()
-        cookie = self.headers.get("Cookie", "")
-        for part in cookie.split(";"):
+        for part in self.headers.get("Cookie", "").split(";"):
             name, _, value = part.strip().partition("=")
             if name == COOKIE_NAME:
                 return value.strip()
@@ -153,7 +254,30 @@ class Handler(BaseHTTPRequestHandler):
     def _authorized(self) -> bool:
         if not self.token:
             return True
-        return self._token_from_request() == self.token
+        # Сначала проверяем сам токен: иначе чужие неудачные попытки с того же IP
+        # (NAT, общий прокси) заблокировали бы владельца — это DoS на себя.
+        if hmac.compare_digest(self._token_from_request(), self.token):
+            with LOCK:
+                FAILS.pop(self._client_ip(), None)
+            return True
+        if self._limited():
+            return False
+        self._note_failure()
+        return False
+
+    def _same_origin(self) -> bool:
+        """Origin/Referer, если присланы, обязаны совпадать с Host: защита от CSRF."""
+        for header in ("Origin", "Referer"):
+            value = self.headers.get(header)
+            if not value:
+                continue
+            host = urlsplit(value).netloc
+            if host and host != self.headers.get("Host"):
+                return False
+        return True
+
+    def _is_json_request(self) -> bool:
+        return (self.headers.get("Content-Type") or "").split(";")[0].strip() == "application/json"
 
     def _send(self, status: int, body: bytes, ctype: str, headers: dict | None = None) -> None:
         self.send_response(status)
@@ -161,7 +285,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+                         "script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'")
+        if self.headers.get("X-Forwarded-Proto", "").lower() == "https":
+            self.send_header("Strict-Transport-Security", "max-age=31536000")
         for key, value in (headers or {}).items():
             self.send_header(key, value)
         self.end_headers()
@@ -170,11 +301,13 @@ class Handler(BaseHTTPRequestHandler):
     def _html(self, status: int, markup: str, headers: dict | None = None) -> None:
         self._send(status, markup.encode(), "text/html; charset=utf-8", headers)
 
-    def _json(self, status: int, payload) -> None:
+    def _json(self, status: int, payload, headers: dict | None = None) -> None:
         self._send(status, json.dumps(payload, ensure_ascii=False).encode(),
-                   "application/json; charset=utf-8")
+                   "application/json; charset=utf-8", headers)
 
     def _read_body(self, limit: int = 512 * 1024) -> bytes | None:
+        if (self.headers.get("Content-Length") or "").strip() in ("", "0"):
+            return None
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
@@ -189,11 +322,13 @@ class Handler(BaseHTTPRequestHandler):
                 return None
         return raw
 
-    def _deny_page(self) -> None:
-        self._html(401, pages.page("нужен токен", """
-<h1>Нужен токен</h1>
-<p>Откройте страницу с параметром <code>?token=ВАШ_ТОКЕН</code> один раз — коллектор запомнит его в cookie.</p>
-"""))
+    def _deny_page(self, status: int = 401) -> None:
+        retry = {"Retry-After": str(AUTH_WINDOW_S)} if status == 429 else None
+        self._html(status, pages.page("доступ", f"""
+<h1>{'Слишком много попыток' if status == 429 else 'Нужен токен'}</h1>
+<p>{'Подождите минуту и обновите страницу.' if status == 429 else
+     'Откройте страницу с параметром <code>?token=ВАШ_ТОКЕН</code> один раз — коллектор запомнит его в cookie.'}</p>
+"""), retry)
 
     # --------------------------------------------------------------------- POST
     def do_POST(self) -> None:
@@ -209,12 +344,19 @@ class Handler(BaseHTTPRequestHandler):
                 payload = json.loads(raw.decode("utf-8"))
             except (ValueError, UnicodeDecodeError):
                 return self._json(400, {"error": "bad json"})
-            if not isinstance(payload, dict) or not isinstance(payload.get("host"), dict):
-                return self._json(400, {"error": "missing host"})
+            if not isinstance(payload, dict) or not isinstance(payload.get("host"), dict) \
+                    or payload.get("schema") != 1:
+                return self._json(400, {"error": "unsupported payload"})
             return self._json(200, {"ok": True, "host": store(self.data_dir, payload)})
 
+        # ниже — только из своей страницы: cookie + JSON + тот же Origin
         if not self._authorized():
-            return self._json(401, {"error": "unauthorized"})
+            return self._deny_page(429 if self._limited() else 401) \
+                if not self._is_json_request() else self._json(401, {"error": "unauthorized"})
+        if not self._same_origin():
+            return self._json(403, {"error": "cross-origin rejected"})
+        if not self._is_json_request():
+            return self._json(415, {"error": "content-type must be application/json"})
 
         if path == "/api/keys":
             raw = self._read_body()
@@ -244,8 +386,7 @@ class Handler(BaseHTTPRequestHandler):
                 data = json.loads(raw.decode("utf-8"))
             except ValueError:
                 return self._json(400, {"error": "bad json"})
-            result = sshmod.run_command(self.data_dir, host, str(data.get("command", "")))
-            return self._json(200 if result.get("ok") else 200, result)
+            return self._json(200, sshmod.run_command(self.data_dir, host, str(data.get("command", ""))))
 
         return self._json(404, {"error": "not found"})
 
@@ -254,8 +395,11 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path.rstrip("/") or "/"
         if not self._authorized():
             return self._json(401, {"error": "unauthorized"})
+        if not self._same_origin():
+            return self._json(403, {"error": "cross-origin rejected"})
         if path.startswith("/api/keys/"):
             host = safe_host(path[len("/api/keys/"):])
+            sshmod.audit(self.data_dir, {"event": "key.delete", "host": host, "actor": "token"})
             return self._json(200, {"ok": sshmod.remove_key(self.data_dir, host)})
         return self._json(404, {"error": "not found"})
 
@@ -270,11 +414,13 @@ class Handler(BaseHTTPRequestHandler):
                                     "version": VERSION, "at": now_iso()})
 
         if not self._authorized():
-            return self._deny_page()
+            return self._deny_page(429 if self._limited() else 401)
 
-        extra_headers = {}
+        extra_headers: dict[str, str] = {}
         if self.token and (query.get("token") or [""])[0] == self.token:
-            extra_headers["Set-Cookie"] = f"{COOKIE_NAME}={quote(self.token)}; Path=/; HttpOnly; SameSite=Lax"
+            secure = "; Secure" if self.headers.get("X-Forwarded-Proto", "").lower() == "https" else ""
+            extra_headers["Set-Cookie"] = (f"{COOKIE_NAME}={quote(self.token)}; Path=/; "
+                                           f"HttpOnly; SameSite=Strict{secure}")
 
         if path == "/":
             return self._html(200, pages.summary_page(
@@ -284,22 +430,26 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/keys":
             return self._html(200, pages.keys_page(sshmod.load_keys(self.data_dir)), extra_headers)
 
+        if path == "/metrics":
+            return self._send(200, prometheus(hosts_with_snapshots(self.data_dir),
+                                              self.stale_seconds).encode(), "text/plain; version=0.0.4")
+
         if path.startswith("/host/"):
             rest = path[len("/host/"):]
             host, _, tail = rest.partition("/")
             host = safe_host(host)
             if tail == "ssh":
-                return self._html(200, pages.ssh_page(
-                    host, sshmod.target_of(self.data_dir, host)), extra_headers)
+                return self._html(200, pages.ssh_page(host, sshmod.target_of(self.data_dir, host)),
+                                  extra_headers)
             if tail:
                 return self._html(404, pages.page("404", "<h1>Нет такой страницы</h1>"))
             snap = load_latest(self.data_dir, host)
             if not snap:
-                return self._html(404, pages.page("нет данных", f"<h1>Нет данных по {pages.esc(host)}</h1>"))
-            samples = load_history(self.data_dir, host, 24)
-            return self._html(200, pages.host_page(
-                host, snap, samples, sshmod.target_of(self.data_dir, host) is not None,
-                sshmod.target_of(self.data_dir, host)), extra_headers)
+                return self._html(404, pages.page("нет данных",
+                                                  f"<h1>Нет данных по {pages.esc(host)}</h1>"))
+            key_info = sshmod.target_of(self.data_dir, host)
+            return self._html(200, pages.host_page(host, snap, load_history(self.data_dir, host, 24),
+                                                   key_info is not None, key_info), extra_headers)
 
         if path == "/api/audit":
             try:
@@ -325,12 +475,14 @@ class Handler(BaseHTTPRequestHandler):
                 snap = item["snapshot"]
                 result.append({
                     "host": item["host"],
+                    "host_id": snap.get("host_id"),
                     "received_at": snap.get("received_at"),
                     "cpu": (snap.get("cpu") or {}).get("used_pct"),
                     "memory": (snap.get("memory") or {}).get("used_pct"),
                     "failed_services": (snap.get("services") or {}).get("failed"),
                     "web_bad": sum(1 for w in snap.get("web") or [] if not w.get("ok")),
                     "ssh_key": sshmod.target_of(self.data_dir, item["host"]) is not None,
+                    "id_conflict": "id_conflict" in snap,
                 })
             return self._json(200, {"hosts": result, "at": now_iso()})
 
@@ -355,6 +507,15 @@ class Handler(BaseHTTPRequestHandler):
         return self._html(404, pages.page("404", "<h1>Нет такой страницы</h1>"))
 
 
+def retention_loop(data_dir: Path, keep_days: int) -> None:
+    while True:
+        try:
+            prune(data_dir, keep_days)
+        except OSError:
+            pass
+        time.sleep(6 * 3600)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="dsh-monitor-collector")
     ap.add_argument("--config", default="/etc/dsh-monitor/collector.json")
@@ -370,19 +531,31 @@ def main() -> int:
         config = json.loads(Path(args.config).read_text(encoding="utf-8"))
     data_dir = Path(args.data or config.get("data", "/var/lib/dsh-monitor/data"))
     port = args.port or int(config.get("port", 8443))
-    token = args.token if args.token is not None else config.get("token", "")
+    token = args.token if args.token is not None else str(config.get("token", ""))
     bind = args.bind or config.get("bind", "127.0.0.1")
+    keep_days = int(config.get("keep_days", 30))
+
+    # fail closed: без токена наружу не выставляемся
+    if not token and bind not in LOOPBACK_BINDS:
+        raise SystemExit("отказ запуска: пустой token при bind=" + bind +
+                         ". Задайте token в конфиге или слушайте 127.0.0.1 за прокси.")
+    if token and len(token) < 16:
+        print("предупреждение: токен короче 16 символов — сгенерируйте больше", flush=True)
 
     data_dir.mkdir(parents=True, exist_ok=True)
     Handler.data_dir = data_dir
     Handler.token = token
     Handler.stale_seconds = float(config.get("stale_seconds", 180))
     Handler.refresh_seconds = float(config.get("refresh_seconds", 15))
+    Handler.keep_days = keep_days
+
+    prune(data_dir, keep_days)
+    threading.Thread(target=retention_loop, args=(data_dir, keep_days), daemon=True).start()
 
     server = ThreadingHTTPServer((bind, port), Handler)
     print(f"dsh-monitor-collector {VERSION} на {bind}:{port}, данные {data_dir}, "
-          f"токен {'задан' if token else 'НЕ ЗАДАН (открытый доступ!)'}, "
-          f"SSH-ключей: {len(sshmod.load_keys(data_dir))}", flush=True)
+          f"токен {'задан' if token else 'НЕ ЗАДАН (только loopback!)'}, "
+          f"ключей: {len(sshmod.load_keys(data_dir))}, хранить {keep_days} дн", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

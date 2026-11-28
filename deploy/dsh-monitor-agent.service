@@ -8,16 +8,27 @@ Wants=network-online.target
 Type=simple
 ExecStart=/usr/bin/python3 /opt/dsh-monitor/agent/agent.py --config /etc/dsh-monitor/agent.json
 Restart=always
-RestartSec=10
-# агент читает /proc, journalctl и systemctl, поэтому нужен доступ к systemd-journal
-User=root
-# агент ничего не пишет вне очереди при недоступном коллекторе
+RestartSec=10s
+# Отдельный системный пользователь: агент только читает /proc, systemctl show и журнал.
+# Права root ему не нужны — доступ к journalctl даёт группа systemd-journal.
+User=dsh-monitor
+Group=dsh-monitor
+SupplementaryGroups=systemd-journal
 StateDirectory=dsh-monitor
 StateDirectoryMode=0750
 NoNewPrivileges=yes
-ProtectSystem=full
+ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=no
+ReadWritePaths=/var/lib/dsh-monitor
 
 [Install]
 WantedBy=multi-user.target

@@ -8,18 +8,29 @@ Wants=network-online.target
 Type=simple
 ExecStart=/usr/bin/python3 /opt/dsh-monitor/collector/collector.py --config /etc/dsh-monitor/collector.json
 Restart=always
-RestartSec=5
-# сервису нужны ssh-клиент и каталог с ключами
+RestartSec=5s
+# Коллектор хранит приватные ключи и запускает ssh, поэтому:
+#  * отдельный системный пользователь без shell;
+#  * ProtectHome=read-only: чужие ~/.ssh и agent-forwarding недоступны;
+#  * адреса ограничены inet/inet6/afx — unix-сокеты не нужны, кроме приватных.
+User=dsh-monitor
+Group=dsh-monitor
 StateDirectory=dsh-monitor
 StateDirectoryMode=0750
 NoNewPrivileges=yes
-ProtectSystem=full
+ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=yes
-# коллектор хранит приватные ключи и запускает ssh — не даём ему больше, чем нужно
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
 SystemCallFilter=@system-service
 SystemCallArchitectures=native
+ReadWritePaths=/var/lib/dsh-monitor
 
 [Install]
 WantedBy=multi-user.target

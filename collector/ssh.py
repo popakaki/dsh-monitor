@@ -58,7 +58,14 @@ def add_key(data_dir: Path, host: str, private_key: str, user: str = "root",
     if "PRIVATE KEY" not in private_key:
         raise ValueError("это не приватный ключ (нужен текст с BEGIN ... PRIVATE KEY)")
     target.write_text(private_key if private_key.endswith("\n") else private_key + "\n", encoding="utf-8")
-    os.chmod(target, 0o600)
+    try:
+        os.chmod(target, 0o600)  # ssh откажется читать ключ с широкими правами
+    except OSError:
+        pass
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        mode = target.stat().st_mode & 0o777
+        if mode & 0o077:
+            raise ValueError(f"не удалось закрыть права на {target} ({oct(mode)}) — ssh его не примет")
     registry = load_keys(data_dir)
     registry[key_name] = {"user": user, "port": int(port), "address": address or host,
                           "key": str(target), "added_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
@@ -93,17 +100,31 @@ def audit(data_dir: Path, event: dict) -> None:
         pass
 
 
-def build_command(target: dict, command: str) -> list[str]:
-    """Команда ssh. Remote-команда оборачивается в sh -lc, чтобы работали пайпы."""
-    return [
+def build_command(target: dict, command: str, data_dir: Path | None = None) -> list[str]:
+    """Команда ssh. Remote-команда оборачивается в sh -lc, чтобы работали пайпы.
+
+    Инварианты:
+      * IdentitiesOnly=yes — не подхватываем случайные ключи и agent;
+      * свой known_hosts в каталоге коллектора, а не пользовательский: смена
+        host key видна как MITM, а не тонет среди чужих записей;
+      * StrictHostKeyChecking=accept-new — первый контакт доверяем, последующие
+        изменения отвергаем (ошибка в stderr, код 255).
+    """
+    known = (data_dir / "known_hosts") if data_dir else None
+    args = [
         "ssh", "-i", target["key"], "-p", str(target["port"]),
         "-o", "BatchMode=yes",
+        "-o", "IdentitiesOnly=yes",
         "-o", "StrictHostKeyChecking=accept-new",
         "-o", "ConnectTimeout=10",
         "-o", "ServerAliveInterval=15",
-        f"{target['user']}@{target['address']}", "--",
-        f"sh -lc {shlex.quote(command)}",
+        "-o", "ServerAliveCountMax=3",
     ]
+    if known is not None:
+        known.parent.mkdir(parents=True, exist_ok=True)
+        args += ["-o", f"UserKnownHostsFile={known}", "-o", "GlobalKnownHostsFile=/dev/null"]
+    args += [f"{target['user']}@{target['address']}", "--", f"sh -lc {shlex.quote(command)}"]
+    return args
 
 
 def run_command(data_dir: Path, host: str, command: str, timeout: int = DEFAULT_TIMEOUT,
@@ -119,7 +140,7 @@ def run_command(data_dir: Path, host: str, command: str, timeout: int = DEFAULT_
 
     started = time.monotonic()
     try:
-        proc = subprocess.run(build_command(target, command), capture_output=True, text=True,
+        proc = subprocess.run(build_command(target, command, data_dir), capture_output=True, text=True,
                               timeout=timeout, check=False)
         result = {
             "ok": proc.returncode == 0,
@@ -138,5 +159,5 @@ def run_command(data_dir: Path, host: str, command: str, timeout: int = DEFAULT_
                   "ms": int((time.monotonic() - started) * 1000), "host": host, "command": command}
 
     audit(data_dir, {"event": "ssh.run", "host": host, "actor": actor, "command": command,
-                     "code": result.get("code"), "ok": result["ok"]})
+                     "code": result.get("code"), "ok": result["ok"], "ms": result.get("ms")})
     return result
