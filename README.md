@@ -280,7 +280,7 @@ proxy_read_timeout 3600s;
 use_sudo и добавьте узкий sudoers только на чтение:
 
 ```sudoers
-dsh-monitor ALL=(root) NOPASSWD: /usr/bin/du, /usr/bin/find, /usr/bin/journalctl
+dsh-monitor ALL=(root) NOPASSWD: /usr/bin/du, /usr/bin/journalctl
 ```
 
 JSON-версия блока: GET /api/hosts/<host>/disk.

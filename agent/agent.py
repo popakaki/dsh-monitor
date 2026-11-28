@@ -44,7 +44,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 SPOOL_LIMIT = 500
 WEB_WORKERS = 8
 WEB_BUDGET_S = 25.0
@@ -373,10 +373,11 @@ def disk_analysis(config: dict, runner=run) -> dict:
             result["partial"] = True
 
     if cfg.get("largest_files", True):
+        # Именно du, а не find: find через sudo даёт -exec и фактически root.
+        # du только читает и умеет порог -t, что нам и нужно.
         threshold = str(cfg.get("largest_threshold", "200M"))
-        text = runner(prefix + ["find", "/", "-xdev", "-type", "f", "-size", threshold,
-                                "-printf", "%s\t%p\n"], timeout=120)
-        result["largest_files"] = parse_find_sizes(text)[: int(cfg.get("largest_count", 10))]
+        text = runner(prefix + ["du", "-x", "-a", "-B1", "-t", threshold, "/"], timeout=180)
+        result["largest_files"] = parse_du(text)[: int(cfg.get("largest_count", 10))]
 
     result["journal_bytes"] = parse_journal(runner(prefix + ["journalctl", "--disk-usage"], timeout=20))
 

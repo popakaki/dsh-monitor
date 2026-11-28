@@ -57,7 +57,7 @@ def main() -> int:
     checks.append(("du: нули не теряются", any(e["bytes"] == 0 for e in entries), ""))
 
     files = agent.parse_find_sizes(FIND)
-    checks.append(("find: крупные файлы отсортированы",
+    checks.append(("du -a: крупные файлы отсортированы",
                    files[0]["path"] == "/swap.img" and len(files) == 2, str(files[:1])))
 
     checks.append(("journal: 3.9G → байты",
@@ -73,11 +73,9 @@ def main() -> int:
 
     def runner(cmd, timeout=10):
         calls.append(cmd)
-        joined = " ".join(cmd)
         if "du" in cmd:
-            return DU
-        if "find" in cmd:
-            return FIND
+            # -a -t = перечисление крупных файлов; обычный du даёт каталоги
+            return FIND if "-a" in cmd else DU
         if "journalctl" in cmd:
             return JOURNAL
         if "docker" in cmd:
