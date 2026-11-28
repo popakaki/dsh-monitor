@@ -47,7 +47,7 @@ jobs:
           import json
           json.dump({"disk_analysis": {"enabled": True, "paths": ["/tmp/probe"], "top": 5,
                                        "largest_files": True, "largest_threshold": "1M",
-                                       "largest_count": 5, "use_sudo": False}},
+                                       "largest_count": 5, "largest_path": "/tmp/probe", "use_sudo": False}},
                     open('/tmp/probe-cfg.json', 'w'))
           PY
           DSH_ANALYSIS_CACHE=/tmp/probe-out.json python agent/agent.py --disk-probe --config /tmp/probe-cfg.json
