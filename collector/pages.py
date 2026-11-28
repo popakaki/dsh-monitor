@@ -23,6 +23,13 @@ CSS = """
  .card{background:#161a21;border:1px solid #23262e;border-radius:10px;padding:12px 16px;min-width:140px}
  .card b{display:block;font-size:22px;margin-top:2px}
  .nav{display:flex;gap:16px;margin:14px 0 0;font-size:13px}
+ .tabs{display:flex;flex-wrap:wrap;gap:4px;margin:16px 0 0;border-bottom:1px solid #23262e}
+ .tab{padding:8px 14px;border-radius:8px 8px 0 0;color:#8b93a7;font-size:13px;border:1px solid transparent}
+ .tab:hover{color:#e6e6e6;text-decoration:none}
+ .tab.active{background:#161a21;border-color:#23262e;border-bottom-color:#161a21;color:#e6e6e6}
+ .panel{display:none;padding-top:6px}
+ .panel.active{display:block}
+ #termframe{display:block}
  pre{background:#11141a;border:1px solid #23262e;border-radius:10px;padding:12px;overflow:auto;
      max-height:420px;white-space:pre-wrap;word-break:break-word}
  textarea,input{background:#11141a;border:1px solid #2b3040;color:#e6e6e6;border-radius:8px;padding:8px;font:13px ui-monospace,monospace;width:100%;box-sizing:border-box}
@@ -176,6 +183,18 @@ def host_page(host: str, snap: dict, samples: list[dict], has_key: bool, key_inf
         f"<span class='warn'>SSH-ключ для хоста не заведён</span> — <a href='/keys'>добавить</a>"
     )
 
+    tabs = [
+        ("overview", "Обзор"),
+        ("services", f"Службы{'' if not services.get('failed') else ' ⚠'}"),
+        ("sites", f"Сайты{'' if all(w.get('ok') for w in web) else ' ⚠'}"),
+        ("disk", "Диск"),
+        ("access", "Доступы"),
+        ("manage", "Управление"),
+        ("terminal", "Терминал"),
+    ]
+    tab_bar = "".join(
+        f"<a class='tab' data-tab='{key}' href='#{key}'>{esc(label)}</a>" for key, label in tabs
+    )
     body = f"""
 <h1>{esc(host)} {tags}</h1>
 <small>{esc(host_meta.get('os'))} · ядро {esc(host_meta.get('kernel'))} · {esc(host_meta.get('arch'))}
@@ -184,55 +203,96 @@ def host_page(host: str, snap: dict, samples: list[dict], has_key: bool, key_inf
 {conflict}
 <div class="nav"><a href="/">← сводка</a><a href="/keys">ключи</a><a href="/metrics">метрики</a></div>
 
-<div class="cards">
- <div class="card">CPU<b>{cpu.get('used_pct', 0)}%</b><small>{cpu.get('cores', 0)} ядер</small></div>
- <div class="card">RAM<b>{mem.get('used_pct', 0)}%</b><small>swap {mem.get('swap_used_pct', 0)}%</small></div>
- <div class="card">Load<b>{load.get('1m')}</b><small>{load.get('5m')} / {load.get('15m')}</small></div>
- <div class="card">Сеть<b>{net.get('rx_bps', 0) / 1024:.0f} КБ/с</b><small>tx {net.get('tx_bps', 0) / 1024:.0f} КБ/с</small></div>
- <div class="card">Упало служб<b class="{'fail' if services.get('failed') else 'ok'}">{services.get('failed', 0)}</b><small>всего {services.get('total', 0)}</small></div>
- <div class="card">SSH-fail 24ч<b class="{'warn' if access.get('failed_24h') else 'ok'}">{access.get('failed_24h', 0)}</b><small>сессий {access.get('active_count', 0)}</small></div>
-</div>
+<nav class="tabs">{tab_bar}</nav>
 
-<h2>Управление</h2>
-<p class="muted">Действия идут по SSH с ключом хоста и требуют sudoers на цели
-(готовый сниппет — на странице <a href="/keys">ключей</a>). Каждое действие
-подтверждается вводом имени хоста и пишется в аудит.</p>
-<button class="danger" onclick="act('host.reboot')">Перезагрузить хост</button>
-<pre id="actout">—</pre>
+<section class="panel" id="panel-overview">
+ <div class="cards">
+  <div class="card">CPU<b>{cpu.get('used_pct', 0)}%</b><small>{cpu.get('cores', 0)} ядер</small></div>
+  <div class="card">RAM<b>{mem.get('used_pct', 0)}%</b><small>swap {mem.get('swap_used_pct', 0)}%</small></div>
+  <div class="card">Load<b>{load.get('1m')}</b><small>{load.get('5m')} / {load.get('15m')}</small></div>
+  <div class="card">Сеть<b>{net.get('rx_bps', 0) / 1024:.0f} КБ/с</b><small>tx {net.get('tx_bps', 0) / 1024:.0f} КБ/с</small></div>
+  <div class="card">Упало служб<b class="{'fail' if services.get('failed') else 'ok'}">{services.get('failed', 0)}</b><small>всего {services.get('total', 0)}</small></div>
+  <div class="card">SSH-fail 24ч<b class="{'warn' if access.get('failed_24h') else 'ok'}">{access.get('failed_24h', 0)}</b><small>сессий {access.get('active_count', 0)}</small></div>
+ </div>
+ <h2>История (последние {len(samples)} снимков)</h2>
+ <div class="cards">
+  <div class="card">CPU{sparkline(cpu_hist)}</div>
+  <div class="card">RAM{sparkline(mem_hist)}</div>
+ </div>
+ <h2>Диски</h2>
+ <table><thead><tr><th>точка</th><th>занято</th><th>объём</th></tr></thead><tbody>{disk_rows}</tbody></table>
+ <p>{ssh_block}</p>
+</section>
 
-<h2>История (последние {len(samples)} снимков)</h2>
-<div class="cards">
- <div class="card">CPU{sparkline(cpu_hist)}</div>
- <div class="card">RAM{sparkline(mem_hist)}</div>
-</div>
+<section class="panel" id="panel-services">
+ <h2>Службы</h2>
+ <p class="muted">Кнопки restart/stop/start идут по SSH с ключом хоста; каждое действие
+ подтверждается вводом имени хоста и пишется в аудит.</p>
+ <table><thead><tr><th>служба</th><th>активна</th><th>состояние</th><th>перезапусков</th><th>действия</th></tr></thead>
+ <tbody>{svc_rows}</tbody></table>
+ <pre id="actout">—</pre>
+</section>
 
-<h2>SSH</h2>
-<p>{ssh_block}</p>
+<section class="panel" id="panel-sites">
+ <h2>Сайты</h2>
+ <table><thead><tr><th>URL</th><th>код</th><th>задержка</th><th>TLS</th><th>ошибка</th></tr></thead>
+ <tbody>{web_rows}</tbody></table>
+ <p class="muted">Проверки идут с этого сервера каждые {esc(snap.get('_interval_hint', '60'))} с.
+ Список задаётся в <code>web</code> конфига агента.</p>
+</section>
 
-<h2>Службы</h2>
-<table><thead><tr><th>служба</th><th>активна</th><th>состояние</th><th>перезапусков</th><th>действия</th></tr></thead>
-<tbody>{svc_rows}</tbody></table>
+<section class="panel" id="panel-disk">
+ {disk_section(snap)}
+</section>
 
-<h2>Сайты</h2>
-<table><thead><tr><th>URL</th><th>код</th><th>задержка</th><th>TLS</th><th>ошибка</th></tr></thead>
-<tbody>{web_rows}</tbody></table>
+<section class="panel" id="panel-access">
+ <h2>Доступы</h2>
+ <table><thead><tr><th>пользователь</th><th>терминал</th><th>откуда</th><th>с</th></tr></thead>
+ <tbody>{sess_rows}</tbody></table>
+</section>
 
-<h2>Диски</h2>
-<table><thead><tr><th>точка</th><th>занято</th><th>объём</th></tr></thead><tbody>{disk_rows}</tbody></table>
+<section class="panel" id="panel-manage">
+ <h2>Управление хостом</h2>
+ <p class="muted">Требуется sudoers на цели (сниппет — на странице <a href="/keys">ключей</a>).
+ Подтверждение — ввод имени хоста.</p>
+ <button class="danger" onclick="act('host.reboot')">Перезагрузить хост</button>
+ <pre id="actout2">—</pre>
+ <h2>Консоль команд</h2>
+ <p><a href="/host/{esc(host)}/ssh">Открыть консоль (без tty, для скриптов)</a></p>
+</section>
 
-{disk_section(snap)}
-
-<h2>Доступы</h2>
-<table><thead><tr><th>пользователь</th><th>терминал</th><th>откуда</th><th>с</th></tr></thead>
-<tbody>{sess_rows}</tbody></table>
+<section class="panel" id="panel-terminal">
+ <h2>Терминал (PTY)</h2>
+ <p class="muted">Настоящий терминал: vim/htop/цвета работают. Сессия пишется в аудит.</p>
+ <iframe id="termframe" title="terminal" data-src="/host/{esc(host)}/term"
+  style="width:100%;height:76vh;border:1px solid #23262e;border-radius:10px;background:#0b0d11"></iframe>
+</section>
 
 <script>
 const HOST = '{esc(host)}';
+
+function showTab(key) {{
+  const known = new Set([...document.querySelectorAll('.tab')].map(t => t.dataset.tab));
+  if (!known.has(key)) key = 'overview';
+  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === key));
+  document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'panel-' + key));
+  const frame = document.getElementById('termframe');
+  if (key === 'terminal' && frame && !frame.src) {{ frame.src = frame.dataset.src; }}
+}}
+document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', (e) => {{
+  e.preventDefault();
+  const key = t.dataset.tab;
+  history.replaceState(null, '', '#' + key);
+  showTab(key);
+}}));
+window.addEventListener('hashchange', () => showTab(location.hash.slice(1)));
+showTab(location.hash.slice(1) || 'overview');
+
 async function act(action, unit) {{
   const label = action + (unit ? ' ' + unit : '');
   const typed = prompt('Подтвердите: введите имя хоста\\n\\n' + label + ' на ' + HOST);
   if (typed !== HOST) {{ return; }}
-  const out = document.getElementById('actout');
+  const out = document.getElementById('actout2') || document.getElementById('actout');
   out.textContent = 'выполняется…';
   try {{
     const res = await fetch('/api/actions/' + encodeURIComponent(HOST) + '/run', {{
@@ -379,33 +439,38 @@ def terminal_page(host: str) -> str:
 <h1>Терминал · {esc(host)}</h1>
 <small>PTY через WebSocket · в audit.jsonl пишется только факт сессии, не нажатия</small>
 <div class="nav"><a href="/host/{esc(host)}">← детали хоста</a><a href="/">сводка</a><a href="/keys">ключи</a></div>
+<link rel="stylesheet" href="/assets/xterm.css">
 <div id="term" style="height:72vh;margin-top:14px;border:1px solid #23262e;border-radius:10px;
- padding:6px;background:#0b0d11"></div>
+ padding:8px;background:#0b0d11;box-sizing:border-box;overflow:hidden"></div>
 <script src="/assets/xterm.js"></script>
 <script src="/assets/addon-fit.js"></script>
 <script>
 const HOST = '{esc(host)}';
+const holder = document.getElementById('term');
 const term = new Terminal({{
   cursorBlink: true,
   fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace',
   fontSize: 13,
   scrollback: 5000,
+  allowProposedApi: true,
   theme: {{ background: '#0b0d11', foreground: '#e6e6e6', cursor: '#7fb4ff' }}
 }});
 const fit = new FitAddon.FitAddon();
 term.loadAddon(fit);
-term.open(document.getElementById('term'));
-fit.fit();
+term.open(holder);
+
+function refit() {{
+  try {{ fit.fit(); }} catch (e) {{}}
+  if (sock && sock.readyState === 1) {{
+    sock.send(JSON.stringify({{t: 'resize', c: term.cols, r: term.rows}}));
+  }}
+}}
 
 const proto = location.protocol === 'https:' ? 'wss' : 'ws';
 const sock = new WebSocket(proto + '://' + location.host + '/term/' + encodeURIComponent(HOST) + '/ws');
 sock.binaryType = 'arraybuffer';
 
-function sendResize() {{
-  if (sock.readyState === 1) sock.send(JSON.stringify({{t: 'resize', c: term.cols, r: term.rows}}));
-}}
-
-sock.onopen = () => {{ sendResize(); term.focus(); }};
+sock.onopen = () => {{ refit(); term.focus(); }};
 sock.onmessage = (ev) => {{
   if (typeof ev.data === 'string') {{
     try {{
@@ -418,12 +483,18 @@ sock.onmessage = (ev) => {{
   term.write(new Uint8Array(ev.data));
 }};
 sock.onclose = () => term.write('\\r\\n[соединение закрыто]\\r\\n');
-sock.onerror = () => term.write('\\r\\n[ошибка соединения]\\r\\n');
+sock.onerror = () => term.write('\\r\\n[ошибка соединения: проверьте, что nginx пропускает Upgrade]\\r\\n');
 
 term.onData((data) => {{
   if (sock.readyState === 1) sock.send(new TextEncoder().encode(data));
 }});
-window.addEventListener('resize', () => {{ fit.fit(); sendResize(); }});
+term.onResize(() => {{
+  if (sock.readyState === 1) sock.send(JSON.stringify({{t: 'resize', c: term.cols, r: term.rows}}));
+}});
+
+new ResizeObserver(() => refit()).observe(holder);
+window.addEventListener('resize', refit);
+requestAnimationFrame(() => {{ refit(); term.focus(); }});
 </script>"""
     return page(f"Терминал · {host}", body)
 

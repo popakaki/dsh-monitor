@@ -179,6 +179,7 @@ def main() -> int:
             return 1
 
         status, page = http(base + "/host/local/term", headers=auth)
+        checks.append(("страница терминала подключает xterm.css", "xterm.css" in page, ""))
         checks.append(("страница терминала отдаётся",
                        status == 200 and "xterm.js" in page and "/term/" in page, str(status)))
 
@@ -189,7 +190,7 @@ def main() -> int:
         checks.append(("обход пути в ассетах закрыт", status in (400, 404), str(status)))
 
         sock, status_line, head, expected = ws_connect("127.0.0.1", port, "/term/local/ws", TOKEN)
-        checks.append(("рукопожатие WS → 101", "101" in status_line, status_line))
+        checks.append(("рукопожатие WS → HTTP/1.1 101", status_line.startswith("HTTP/1.1 101"), status_line))
         checks.append(("Sec-WebSocket-Accept корректен", expected in head, ""))
 
         wait = expect(sock, b"TERM READY")

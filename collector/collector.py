@@ -43,7 +43,7 @@ import terminal
 import ssh as sshmod
 import actions
 
-VERSION = "1.7.5"
+VERSION = "1.8.0"
 SAFE_HOST = re.compile(r"[^A-Za-z0-9._-]+")
 COOKIE_NAME = "dsh_mon_token"
 LOOPBACK_BINDS = {"127.0.0.1", "::1", "localhost"}
@@ -220,6 +220,9 @@ def prometheus(hosts: list[dict], stale_seconds: float) -> str:
 
 class Handler(BaseHTTPRequestHandler):
     server_version = f"dsh-monitor/{VERSION}"
+    # HTTP/1.1 обязателен: браузер отвергает WebSocket-handshake, если сервер
+    # отвечает «HTTP/1.0 101». Все ответы отправляем с Content-Length.
+    protocol_version = "HTTP/1.1"
     data_dir: Path
     token: str
     stale_seconds: float

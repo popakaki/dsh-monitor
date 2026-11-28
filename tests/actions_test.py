@@ -143,6 +143,10 @@ def main() -> int:
                        {"action.blocked", "ssh.run"} <= kinds, str(sorted(kinds))))
 
         status, page = call(base + "/host/h1", headers=auth)
+        checks.append(("страница хоста разбита на табы",
+                       'class="tabs"' in page and "data-tab=" in page
+                       and "panel-disk" in page and "panel-terminal" in page,
+                       "нет разметки табов"))
         checks.append(("на странице хоста есть кнопка reboot и restart",
                        status == 200 and "Перезагрузить хост" in page and "service.restart" in page,
                        str(status)))
